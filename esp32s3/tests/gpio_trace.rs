@@ -53,9 +53,14 @@ fn num(message: &str, key: &str) -> u64 {
 /// ids. Returns the comment, the wires (id -> name), the initial values and the changes.
 struct Vcd { comment: String, wires: BTreeMap<String, String>, initial: BTreeMap<String, char>, changes: Vec<(u64, String, char)> }
 fn parse_vcd(text: &str) -> Vcd {
-    let mut tokens = text.split_whitespace().peekable();
+    let mut tokens = text.split_whitespace();
     let (mut comment, mut wires, mut initial, mut changes) = (String::new(), BTreeMap::new(), BTreeMap::new(), Vec::new());
-    let section = |tokens: &mut std::iter::Peekable<std::str::SplitWhitespace>| { let mut body = Vec::new(); for t in tokens.by_ref() { if t == "$end" { return body.join(" "); } body.push(t); } panic!("unterminated section") };
+    // a header section's words up to its `$end`
+    let section = |tokens: &mut std::str::SplitWhitespace| {
+        let mut body = Vec::new();
+        for t in tokens.by_ref() { if t == "$end" { return body.join(" "); } body.push(t); }
+        panic!("unterminated section")
+    };
     let mut timescale = String::new();
     let mut defined = false;
     let mut time: Option<u64> = None;

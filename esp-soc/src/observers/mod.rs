@@ -1,6 +1,7 @@
 //! The observers that ship with the emulator: the classic debugging aids (trace, breakpoints,
 //! watchpoints, register trace, pc histogram, register access statistics) and the analyses that
-//! run at full speed on the block path (block profile, coverage, interrupt latency, VCD) and the page's bounded GPIO trace.
+//! run at full speed on the block path (block profile, coverage, interrupt latency, VCD, and the
+//! page's bounded GPIO trace).
 pub mod block_profile;
 pub mod breakpoints;
 pub mod coverage;
