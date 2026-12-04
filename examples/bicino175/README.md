@@ -67,6 +67,10 @@ Inputs record observed guest time, not an exact input execution timestamp;
 use `--script` for deterministic guest-time replay. Live termination is never
 reported as a passing test; `run` performs bounded boot checks.
 
+What the live page costs: `tools/bicino_viewer_bench.py` replays the same script
+unpaced, paced, with the web server and with a headless viewer;
+[viewer-bench.md](viewer-bench.md) has the December 4 numbers.
+
 Session startup verifies cached image hashes. `--no-build` reuses the emulator
 binary explicitly. `--timeout 120` can help while heavy compiler jobs saturate
 the host. A timeout/panic/start failure retains logs and stops the owned worker.
