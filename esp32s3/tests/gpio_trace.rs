@@ -1,7 +1,9 @@
-//! The page's bounded GPIO trace (`gpio_trace` on the WebSocket): a board toggles a pin through
-//! its edge queue (as a touch controller's interrupt line does) and the page presses BOOT
-//! (`btn`, GPIO0) until the ring overflows on purpose. The trace keeps the newest edges in time
-//! order, counts what it dropped, says so to the page and in the VCD, and the VCD parses.
+//! The page's bounded GPIO trace (`gpio_trace` on the WebSocket) through an S3 machine and its page.
+//!
+//! A board toggles a pin through its edge queue (as a touch controller's interrupt line does) and
+//! the page presses BOOT (`btn`, GPIO0) until the ring overflows on purpose. The trace keeps the
+//! newest edges in time order, counts what it dropped, says so to the page and in the VCD, and the
+//! VCD parses.
 use esp_soc::board::{BoardEdge, BoardModel, VirtualCycle};
 use esp_soc::web::WebServer;
 use std::collections::BTreeMap;

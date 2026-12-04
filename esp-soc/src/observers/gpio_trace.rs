@@ -1,7 +1,7 @@
-//! The page's GPIO trace: the last `capacity` edges of the chosen pins, in a ring of fixed size,
-//! with a count of the edges it had to drop, and a VCD of what it holds. The page turns it on and
-//! off (`gpio_trace` on the WebSocket, `docs/web-ui.md`); only while it is on is an observer
-//! attached, so a run with the trace off schedules exactly as one without it.
+//! The page's GPIO trace: a fixed-size ring of the newest GPIO edges, its drop count, and a VCD.
+//!
+//! The page turns it on and off (`gpio_trace` on the WebSocket, `docs/web-ui.md`); only while it
+//! is on is an observer attached, so a run with the trace off schedules exactly as one without it.
 //!
 //! Times are those of `--board socket:` (`docs/socket-board.md`, "Time"): emulated time since
 //! power-on from the bus's cycle counter, which a chip reset does not restart; the page gets whole
@@ -64,15 +64,14 @@ impl GpioTrace {
     /// A pin reported at `level`: an edge if the pin is traced and the level is new (or the
     /// first seen). Edges stay in time order; one reported late goes in its place.
     pub fn record(&mut self, cycle: u64, pin: u8, level: bool) {
-        if !self.traces(pin) || (pin as usize) >= PINS { return; }
+        if (pin as usize) >= PINS || !self.traces(pin) { return; }
         let l = 1 + level as u8;
         if self.last[pin as usize] == l { return; }
         self.last[pin as usize] = l;
         self.seen |= bit(pin);
         self.total += 1;
         if self.ring.len() == self.capacity {
-            let old = self.ring.pop_front().expect("full ring");
-            self.base[old.pin as usize] = 1 + old.level as u8;
+            if let Some(old) = self.ring.pop_front() { self.base[old.pin as usize] = 1 + old.level as u8; }
             self.dropped += 1;
         }
         let at = self.ring.iter().rposition(|e| e.cycle <= cycle).map_or(0, |i| i + 1);
