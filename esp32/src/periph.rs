@@ -37,6 +37,10 @@ const SRC_SPI2: usize = 30;
 const SRC_SPI3: usize = 31;
 const SRC_LEDC: usize = 43;
 const SRC_RMT: usize = 47;
+/// IDF v5.5.4 components/soc/esp32/include/soc/interrupts.h, ETS_PCNT_INTR_SOURCE.
+const SRC_PCNT: usize = 48;
+/// ETS_PWM0_INTR_SOURCE, ETS_PWM1_INTR_SOURCE (same header).
+const SRC_PWM0: usize = 39;
 const SRC_I2C0: usize = 49;
 const SRC_I2C1: usize = 50;
 const SRC_RSA: usize = 51;
@@ -194,6 +198,27 @@ const IOMUX_OFFSETS: [u32; 40] = [
     0x1c, 0x20, 0x14, 0x18, 0x04, 0x08, 0x0c, 0x10,
 ];
 
+/// Pads whose IO_MUX function 0 is GPIO as function 2 is: IDF v5.5.4
+/// register/soc/io_mux_reg.h:115-358, `FUNC_GPIO0_GPIO0_0` to `FUNC_GPIO39_GPIO39_0`.
+/// Reset leaves them at 0. Before IDF v5.5.2 (v5.4.4 on 5.4), `gpio_set_direction` never set the
+/// function; v5.5.4 gpio.c:222-229 sets 2. esp-idf-hal before 0.47 calls only that, so its
+/// `PinDriver::output` on those IDFs drives them at 0; 0.47.0 gpio.rs:1074 selects 2 first.
+const GPIO_AT_FUNCTION_0: u64 = 1 | 1 << 2 | 0b11 << 4 | 0xfff << 16 | 0xff << 32;
+
+/// IO_MUX pad registers after a reset, GPIO n at index n (0 where there is no pad): FUN_DRV 2
+/// (ESP32 datasheet v5.3, "Drive Strength" under Table IO_MUX), FUN_IE/WPU/WPD (bits 9/8/7)
+/// from the Reset column of ESP32 TRM v5.9 Table 6.10-1, MCU_SEL 0. Silicon reads GPIO 13, 14
+/// and 27 with IE alone before the bootloader runs (the table gives IE with WPD, IE with WPU and
+/// nothing), and GPIO 20 and 24 as here; the ROM writes none of these
+/// (docs/evidence/io-mux-reset). The ROM then changes the flash pads and U0TXD.
+const IO_MUX_RESET: [u32; 40] = [
+    0xb00, 0xb00, 0xa80, 0xb00, 0xa80, 0xb00, 0xb00, 0xb00, 0xb00, 0xb00, 0xb00, 0xb00, 0xa80, 0xa00, 0xa00, 0xb00,
+    0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0x800, 0x800, 0x800, 0xa00, 0, 0, 0, 0,
+    0x800, 0x800, 0x800, 0x800, 0x800, 0x800, 0x800, 0x800,
+];
+/// IO_MUX_PIN_CTRL after a reset, as silicon reads it (TRM v5.9 Register 6.33 gives 0).
+const PIN_CTRL_RESET: u32 = 0x3ff;
+
 #[cfg(test)]
 #[path = "gpio_irq_tests.rs"]
 mod gpio_irq_tests;
@@ -221,10 +246,16 @@ impl ClassicGpio {
         esp_soc::pins::ChipPins::ESP32.routes(&self.gpio, &self.route_mux)
     }
     fn new() -> Self {
-        Self {
+        let (mut io_mux, mut route_mux) = (RegRam::new(), RegRam::new());
+        io_mux.write(0, PIN_CTRL_RESET);
+        for (pin, (&off, &v)) in IOMUX_OFFSETS.iter().zip(&IO_MUX_RESET).enumerate().filter(|(_, (&off, _))| off != u32::MAX) {
+            io_mux.write(off, v);
+            route_mux.write(4 + 4 * pin as u32, Self::route_value(pin, v));
+        }
+        let mut gpio = Self {
             gpio: Gpio::new(),
-            io_mux: RegRam::new(),
-            route_mux: RegRam::new(),
+            io_mux,
+            route_mux,
             external: 0,
             signal_out: [false; 256],
             signal_oe: [false; 256],
@@ -234,7 +265,10 @@ impl ClassicGpio {
             irq_routes: [0; 4],
             #[cfg(test)]
             level_refreshes: 0,
-        }
+        };
+        for pin in 0..40 { gpio.sync_pull(pin); }
+        gpio.gpio.input_changes.clear();   // the levels the pulls settle are not edges
+        gpio
     }
     // Classic PINn and matrix select banks precede the shared S3 offsets.
     fn gpio_off(off: u32) -> u32 {
@@ -251,12 +285,16 @@ impl ClassicGpio {
             .filter(|&&off| off != u32::MAX)
             .map_or(0, |&off| self.io_mux.read(off))
     }
-    fn route_value(v: u32) -> u32 {
-        let function = match (v >> 12) & 7 { 1 => 2, 2 => 1, f => f };
+    /// The IO_MUX function, with function 0 on a `GPIO_AT_FUNCTION_0` pad read as the GPIO it is.
+    fn function(pin: usize, v: u32) -> u32 {
+        match (v >> 12) & 7 { 0 if GPIO_AT_FUNCTION_0 & (1 << pin) != 0 => 2, f => f }
+    }
+    fn route_value(pin: usize, v: u32) -> u32 {
+        let function = match Self::function(pin, v) { 1 => 2, 2 => 1, f => f };
         (v & !(7 << 12)) | (function << 12)
     }
     fn matrix_pad(&self, pin: usize) -> bool {
-        (self.mux(pin) >> 12) & 7 == 2
+        Self::function(pin, self.mux(pin)) == 2
     }
     fn direct_signal(pin: usize) -> Option<usize> {
         Some(match pin {
@@ -381,26 +419,32 @@ impl ClassicGpio {
         self.refresh_level_status();
         irq
     }
+    /// The pad goes straight to its pull's level, high without one: setting it high first would
+    /// latch an edge a pulled-down line never makes.
     pub fn release_input(&mut self, pin: u8) {
         if pin >= 40 { return; }
         self.external &= !(1 << pin);
-        self.gpio.set_input(pin, true);
-        self.sync_pull(pin as usize);
+        self.gpio.release_input(pin);
         self.refresh_level_status();
     }
     pub fn restore_inputs(&mut self, old: &Self) {
         for pin in 0..40 { if old.external & (1 << pin) != 0 { self.set_input(pin, old.gpio.input & (1 << pin) != 0); } }
     }
-    fn sync_pull(&mut self, pin: usize) {
-        if pin >= 34 || (self.external | self.rtc_pads) & (1 << pin) != 0 {
-            return;
-        }
+    /// The level an IO_MUX pull holds an undriven pad at, a pull-up winning over a pull-down
+    /// (FUN_PU bit 8, FUN_PD bit 7). `None` without a pull, on an RTC pad (whose pulls are
+    /// RTC_IO's, not modelled) and on GPIO 34 and up (no pulls).
+    fn pull_level(&self, pin: usize) -> Option<bool> {
+        if pin >= 34 || self.rtc_pads & (1 << pin) != 0 { return None; }
         let cfg = self.mux(pin);
-        if cfg & (1 << 8) != 0 {
-            self.gpio.set_input(pin as u8, true);
-        } else if cfg & (1 << 7) != 0 {
-            self.gpio.set_input(pin as u8, false);
-        }
+        if cfg & (1 << 8) != 0 { Some(true) } else if cfg & (1 << 7) != 0 { Some(false) } else { None }
+    }
+    /// The pad's IO_MUX pull goes to the GPIO model as a pull, as on the S3, C3 and C6, not as an
+    /// external drive: an undriven pad sits at its pull's level and floats high without one
+    /// (the reset's pull-down on GPIO 2, 4 and 12, then `pinMode(INPUT)`), and the guest's own
+    /// output still reaches GPIO_IN edges, edge interrupts and PCNT. A board's drive wins.
+    fn sync_pull(&mut self, pin: usize) {
+        let pull = self.pull_level(pin);
+        self.gpio.set_pulls(pin as u8, pull == Some(true), pull == Some(false));
     }
     /// Physical matrix input, retaining inversion. IDF v4.4.7 gpio_reg.h:
     /// GPIO_FUNCm_IN_SEL_CFG source bits 0..5, invert bit 6, matrix-select bit 7.
@@ -489,7 +533,7 @@ impl Device for ClassicGpio {
             let off = off - IOMUX;
             self.io_mux.write(off, v);
             if let Some(pin) = IOMUX_OFFSETS.iter().position(|&candidate| candidate == off) {
-                self.route_mux.write(4 + 4 * pin as u32, Self::route_value(v));
+                self.route_mux.write(4 + 4 * pin as u32, Self::route_value(pin, v));
                 self.sync_pull(pin);
                 self.refresh_level_status();
             }
@@ -534,12 +578,75 @@ impl Device for ClassicGpio {
 
 // The classic UART adds UART_MEM_RX_STATUS (uart_reg.h, UART_MEM_RX_STATUS_REG at 0x60):
 // bits 13-23 hold the receive FIFO write pointer, modelled as the queued count mod 128.
-pub struct ClassicUart(pub Uart);
+/// `.1` is the autobaud edge count: edges the detector has measured since it was enabled. Latched like the
+/// silicon's counters: it keeps its value after the ROM's receive interrupt has drained the FIFO, and clears when the
+/// detector is disabled. `.2` is set while software has cleared TX_DONE and nothing has been transmitted since.
+/// `.3` holds newly enabled INT_ENA bits: INT_ST shows them, the CPU line not until the bus releases them
+/// (`bus::ENA_HOLD`).
+/// Host bytes that do not fit the 128-byte FIFO wait in the shared `Uart`'s queue (`Uart::host_input_queued`).
+/// (A tuple struct, so existing `uart.0` callers keep working.)
+pub struct ClassicUart(pub Uart, u32, bool, u32);
 impl ClassicUart {
     const MEM_RX_STATUS: u32 = 0x60;
-    fn new(layout: UartLayout) -> Self {
-        Self(Uart::new(layout))
+    // The UART's baud-rate auto-detector, which the mask ROM's download boot depends on. `UartConnCheck` calls
+    // `uart_baudrate_detect`, which sets UART_AUTOBAUD_EN (+0x18 bit 0), spins until UART_RXD_CNT (+0x30) exceeds 127,
+    // then reads UART_LOWPULSE (+0x28) and UART_HIGHPULSE (+0x2c) and returns a divisor of
+    // ((high + low) << 3) + 144 in 1/16ths, which it hands to uart_div_modify. On silicon the counters measure the
+    // host's sync pattern (esptool sends 0x55 bytes). Bytes injected by the host have no bit timing, so the counters
+    // would stay 0 and the ROM would wait forever; instead, while the detector is on and bytes are pending, report
+    // about 9 edges per byte, latched until the detector is disabled, and pulse widths for the UART's current baud
+    // (115200 before the ROM has set one).
+    const AUTOBAUD: u32 = 0x18;
+    const LOWPULSE: u32 = 0x28;
+    const HIGHPULSE: u32 = 0x2c;
+    const RXD_CNT: u32 = 0x30;
+    const FIFO: u32 = 0x0;
+    const INT_RAW: u32 = 0x04;
+    const INT_ST: u32 = 0x08;
+    const INT_CLR: u32 = 0x10;
+    // TX_DONE (bit 14) can be cleared on silicon and rises again when the transmitter has sent what it was given. The
+    // shared Uart model keeps it permanently raised (it transmits instantly), which deadlocks the ROM: its
+    // uart_tx_wait_idle clears TX_DONE and then spins `while (INT_RAW & TX_DONE)`, right before the download protocol
+    // jumps into a loaded stub. Here a clear holds TX_DONE down until the next byte is written to the FIFO.
+    const TX_DONE: u32 = 1 << 14;
+    fn tx_done_mask(&self) -> u32 { if self.2 { !Self::TX_DONE } else { !0 } }
+    fn autobaud_sampling(&mut self) -> bool {
+        self.0.read(Self::AUTOBAUD) & 1 != 0 && self.1 > 0
     }
+    /// One bit time in APB cycles, less the 9 cycles the ROM's `+ 144` (9 * 16) adds back, so that
+    /// `((width + width) << 3) + 144` is exactly 16 * (APB / baud).
+    fn pulse_width(&self) -> u32 {
+        let baud = self.0.classic_baud().filter(|b| *b > 0).unwrap_or(115_200) as u64;
+        (80_000_000 / baud).saturating_sub(9) as u32
+    }
+    fn new(layout: UartLayout) -> Self {
+        Self(Uart::new(layout), 0, false, 0)
+    }
+    /// Keep newly enabled interrupt bits off the CPU line until `release`.
+    pub(crate) fn hold(&mut self, bits: u32) { self.3 |= bits; }
+    pub(crate) fn release(&mut self) { self.3 = 0; }
+    /// While the autobaud detector is enabled, received bytes are also what it "measures".
+    fn count_edges(&mut self, n: usize) {
+        if self.0.read(Self::AUTOBAUD) & 1 != 0 { self.1 = self.1.saturating_add(9 * n as u32).min(1023); }
+    }
+    /// Host-injected bytes: what fits is available at once, the rest is released at the baud rate by `advance`
+    /// (esptool sends several KB per packet; see `Uart::host_input_queued`).
+    pub fn host_input(&mut self, data: &[u8]) {
+        self.count_edges(data.len());
+        self.0.host_input_queued(data);
+    }
+    /// Bytes from a board's wire, already at line rate: straight into the FIFO, overflowing as on silicon.
+    pub fn wire_input(&mut self, data: &[u8]) {
+        self.count_edges(data.len());
+        self.0.wire_input(data);
+    }
+    /// Release queued host bytes at the configured baud. Returns whether any moved.
+    pub fn advance(&mut self, cycles: u64, cpu_hz: u64) -> bool {
+        let baud = self.0.classic_baud();
+        self.0.advance(cycles, cpu_hz, baud)
+    }
+    /// CPU cycles until the next queued byte is due, for the idle deadline.
+    pub fn input_deadline(&self, cpu_hz: u64) -> Option<u64> { self.0.input_deadline(cpu_hz, self.0.classic_baud()) }
 }
 impl std::ops::Deref for ClassicUart {
     type Target = Uart;
@@ -554,18 +661,23 @@ impl std::ops::DerefMut for ClassicUart {
 }
 impl Device for ClassicUart {
     fn read(&mut self, off: u32) -> u32 {
-        if off == Self::MEM_RX_STATUS {
-            ((self.0.rx_pending() % 128) as u32) << 13
-        } else {
-            self.0.read(off)
+        match off {
+            Self::MEM_RX_STATUS => ((self.0.rx_pending() % 128) as u32) << 13,
+            Self::RXD_CNT if self.autobaud_sampling() => self.1,
+            Self::LOWPULSE | Self::HIGHPULSE if self.autobaud_sampling() => self.pulse_width(),
+            Self::INT_RAW | Self::INT_ST => self.0.read(off) & self.tx_done_mask(),
+            _ => self.0.read(off),
         }
     }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+        if off == Self::AUTOBAUD && v & 1 == 0 { self.1 = 0; } // detector off: measurements are discarded
+        if off == Self::INT_CLR && v & Self::TX_DONE != 0 { self.2 = true; }
+        if off == Self::FIFO { self.2 = false; } // a transmitted byte completes at once, raising TX_DONE again
         self.0.write(off, v);
         WriteEffect::NONE
     }
     fn irq_sources(&self) -> u64 {
-        self.0.irq() as u64
+        (self.0.int_raw & self.tx_done_mask() & self.0.int_ena & !self.3 != 0) as u64
     }
 }
 
@@ -597,6 +709,19 @@ impl ClassicRtc {
         };
         self.0.ram.write(0x104, crc);
         self.0.ram.write(0x100, conf | (1 << 31));
+    }
+    /// RTC slow ticks left on the main timer, while asleep with it as a wake source. ESP-IDF v5.5.4
+    /// hal/esp32/include/hal/rtc_cntl_ll.h:19-23 rtc_cntl_ll_set_wakeup_timer writes SLP_TIMER0/1
+    /// (0x04/0x08, the high word 16 bits wide) and leaves MAIN_TIMER_ALARM_EN (0x08 bit 16) clear:
+    /// soc/esp32/register/soc/rtc_cntl_reg.h:194-214. WAKEUP_ENA's RTC_TIMER_TRIG_EN, bit 3 of
+    /// [21:11], is what arms it: rtc_cntl_reg.h:505-523, esp_hw_support/port/esp32/include/soc/
+    /// rtc.h:584,587. SLEEP_EN is 0x18 bit 31; wake clears it, so the timer fires once.
+    /// WAKEUP_ENA resets with that bit set (0b1100), so a target of 0 means none was written: a
+    /// model choice, since what silicon does with an unwritten target is not measured.
+    pub(crate) fn sleep_ticks_left(&self) -> Option<u64> {
+        if self.0.ram.read(0x34) & (1 << (11 + 3)) == 0 || self.0.ram.read(0x18) & (1 << 31) == 0 { return None; }
+        let target = u64::from(self.0.ram.read(0x08) & 0xffff) << 32 | u64::from(self.0.ram.read(0x04));
+        (target != 0).then(|| target.saturating_sub(self.0.slow_ticks))
     }
     fn off(off: u32) -> u32 {
         match off {
@@ -646,6 +771,10 @@ impl Device for ClassicRtc {
     }
 }
 
+// ESP-IDF v5.5.4 register/soc/syscon_reg.h:273-274: SYSCON_DATE_REG resets to 0x16042000. Bit 31 is
+// ECO3's third revision bit, which hal/esp32/efuse_hal.c:20 combines with the two eFuse ones below.
+const SYSCON_DATE_ECO3: u32 = 0x1604_2000 | 1 << 31;
+
 // Read-only factory eFuses include revision bits and the MAC address.
 pub struct ClassicEfuse {
     pub ram: RegRam,
@@ -662,7 +791,9 @@ impl ClassicEfuse {
         }
         r.write(0x08, (crc as u32) << 16 | (mac[0] as u32) << 8 | mac[1] as u32);
         r.write(0x0c, 1 << 15); // ECO1+
-        r.write(0x14, 1 << 20); // Revision 2; the loaded ECO3 ROM is selected independently.
+        // IDF v5.5.4 register/soc/efuse_reg.h:221,251: CHIP_VER_REV2 in EFUSE_BLK0_RDATA5_REG. With
+        // CHIP_VER_REV1 above (efuse_reg.h:88,156) and SYSCON_DATE bit 31: v3.0, the ECO3 the ROM is for.
+        r.write(0x14, 1 << 20);
         // IDF v5.5.4 register/soc/efuse_reg.h:169,177-183: EFUSE_BLK0_RDATA4_REG EFUSE_RD_ADC_VREF
         // [12:8]. 0x10 is nominal 1100 mV Vref, sign-magnitude negative zero.
         r.write(0x10, 0x10 << 8);
@@ -686,6 +817,33 @@ impl Device for ClassicEfuse {
     }
 }
 
+/// The SDIO slave link controller (SLC, 0x3ff58000), only as far as the mask ROM's download boot needs it.
+/// `ets_download_boot` runs `slc_init_attach` before it listens on the UART, and that routine writes
+/// SLC_SLC0_TXLINK_STOP (bit 28) to SLC_0TX_LINK_REG (+0x40) and then spins until SLC_SLC0_TXLINK_PARK (bit 31,
+/// read-only) reads 1, i.e. until the link has stopped and parked. IDF v5.5.4 soc/esp32/include/soc/slc_reg.h:
+/// the four link registers are +0x3c SLC_0RX_LINK, +0x40 SLC_0TX_LINK, +0x44 SLC_1RX_LINK, +0x48 SLC_1TX_LINK, each
+/// with RESTART (30), START (29) and STOP (28) as strobes, an address in [19:0] and PARK at bit 31.
+/// No link is ever started here (there is no SDIO host), so every link is always parked. All other SLC
+/// registers are plain read/write storage: nothing in the download path reads their effects.
+pub struct ClassicSlc(pub RegRam);
+impl ClassicSlc {
+    const LINKS: [u32; 4] = [0x3c, 0x40, 0x44, 0x48];
+    const STROBES: u32 = 0b111 << 28;
+    const PARK: u32 = 1 << 31;
+    fn new() -> Self { Self(RegRam::new()) }
+}
+impl Device for ClassicSlc {
+    fn read(&mut self, off: u32) -> u32 {
+        let v = self.0.read(off);
+        if Self::LINKS.contains(&off) { (v & !Self::STROBES) | Self::PARK } else { v }
+    }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+        // The strobes act once and read back as 0; PARK is read-only. Only the address field is kept.
+        self.0.write(off, if Self::LINKS.contains(&off) { v & 0x000f_ffff } else { v });
+        WriteEffect::NONE
+    }
+}
+
 pub struct Peripherals {
     pub dport: Dport,
     pub uart: [ClassicUart; 3],
@@ -695,13 +853,24 @@ pub struct Peripherals {
     pub gpio: ClassicGpio,
     pub ledc: ClassicLedc,
     pub rmt: ClassicRmt,
+    /// PCNT at 0x3FF5_7000, eight units (IDF v5.5.4 soc/esp32/register/soc/reg_base.h DR_REG_PCNT_BASE).
+    pub pcnt: esp_periph::Pcnt,
+    /// MCPWM0/1 at 0x3FF5_E000 and 0x3FF6_C000 (reg_base.h DR_REG_PWM0_BASE/PWM1_BASE; soc/mcpwm_reg.h has
+    /// the S3's offsets), output signals PWM0_OUT0A_IDX 32 and PWM1_OUT0A_IDX 108 (gpio_sig_map.h), clocked
+    /// from PLL_F160M (include/soc/clk_tree_defs.h MCPWM_TIMER_CLK_SRC_DEFAULT) and gated by DPORT
+    /// PERIP_CLK_EN/PERIP_RST_EN bits 17 and 20 (dport_reg.h DPORT_PWM0_CLK_EN, DPORT_PWM1_CLK_EN).
+    pub mcpwm: [esp_periph::Mcpwm; 2],
     pub rtc: ClassicRtc,
     pub efuse: ClassicEfuse,
+    pub syscon: RegRam,
+    pub slc: ClassicSlc,
     pub sha: ClassicSha,
     pub timg: [ClassicTimer; 2],
     pub i2c: [esp_periph::i2c::I2c<16>; 2],
     pub misc: Misc,
     pub spi_exec: bool,
+    /// Either MCPWM group has its clock (DPORT PERIP_CLK_EN), so `tick` looks at them.
+    mcpwm_on: bool,
     clock: ClockTree<1>,
     // Sixth-tick APB phase survives changes of the selected clock source.
     apb_phase: u64,
@@ -738,12 +907,17 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::RtcSlow, 1600)]
     0x50 "UART1" (uart[1]) => [SRC_UART1];
     0x53 "I2C0" (i2c[0]) => [SRC_I2C0];
     0x56 "RMT" (rmt) => [SRC_RMT];
+    0x57 "PCNT" optional (pcnt) => [SRC_PCNT];
+    0x5e "MCPWM0" optional (mcpwm[0]) => [SRC_PWM0];
+    0x6c "MCPWM1" optional (mcpwm[1]) => [SRC_PWM0 + 1];
     0x59 "LEDC" (ledc) => [SRC_LEDC];
+    0x58 "SLC" (slc) => [];
     0x5a "EFUSE" (efuse) => [];
     0x5f "TIMG0" (timg[0]) => [SRC_TG0_T0, SRC_TG0_T1, SRC_TG0_WDT, SRC_TG0_LACT, SRC_TG0_T0_EDGE, SRC_TG0_T0_EDGE + 1, SRC_TG0_T0_EDGE + 2, SRC_TG0_T0_EDGE + 3];
     0x60 "TIMG1" (timg[1]) => [SRC_TG1_T0, SRC_TG1_T1, SRC_TG1_WDT, SRC_TG1_LACT, SRC_TG1_T0_EDGE, SRC_TG1_T0_EDGE + 1, SRC_TG1_T0_EDGE + 2, SRC_TG1_T0_EDGE + 3];
     0x64 "SPI2" (spi[0]) => [SRC_SPI2, SRC_SPI2_DMA];
     0x65 "SPI3" (spi[1]) => [SRC_SPI3, SRC_SPI3_DMA];
+    0x66 "SYSCON" (syscon) => [];
     0x67 "I2C1" (i2c[1]) => [SRC_I2C1];
     0x6e "UART2" (uart[2]) => [SRC_UART2];
 }
@@ -767,6 +941,10 @@ impl Peripherals {
             thrhd_mask: 0x7f,
             rxfifo_rst: 1 << 17,
             rxfifo_cnt_mask: 0xff,
+            autobaud_en: 0, // the classic chip has its own detector (ClassicUart)
+            autobaud_regs: 0,
+            autobaud_clock_hz: 0,
+            reg_update_in_id: false, // the classic chip has no UART_REG_UPDATE
         };
         let mut gpio = ClassicGpio::new();
         gpio.gpio.strap = 0x13; // normal SPI-fast-flash boot, with ROM messages enabled
@@ -783,13 +961,17 @@ impl Peripherals {
             gpio,
             ledc: ClassicLedc::new(),
             rmt: ClassicRmt::new(),
+            pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::Classic),
+            mcpwm: [esp_periph::Mcpwm::new(32, 9), esp_periph::Mcpwm::new(108, 9)],
             rtc: ClassicRtc::new(),
             efuse: ClassicEfuse::new(mac),
+            syscon: { let mut r = RegRam::new(); r.write(0x7c, SYSCON_DATE_ECO3); r },
+            slc: ClassicSlc::new(),
             sha: ClassicSha::new(),
             timg: [ClassicTimer::new(0), ClassicTimer::new(1)],
             i2c: [esp_periph::i2c::I2c::new_classic(), esp_periph::i2c::I2c::new_classic()],
             misc: Misc::new(),
-            spi_exec: false,
+            spi_exec: false, mcpwm_on: false,
             clock: Self::new_clock(),
             apb_phase: 0,
             aes: ClassicAes::new(),
@@ -810,9 +992,13 @@ impl Peripherals {
     }
     pub fn uart_pin_input(&mut self, input: &esp_soc::uart::UartInput) {
         let routes = std::array::from_fn::<_, 3, _>(|port| self.uart_route(port));
-        // The shared helper takes plain UARTs; hand it each wrapped port with its own route.
+        // Same routing as esp_soc::uart::uart_pin_input, through ClassicUart::wire_input so pin-driven bytes are also
+        // counted by the autobaud detector (they are at line rate already: no pacing, and overflow as on silicon).
+        if input.data.is_empty() { return; }
         for (uart, route) in self.uart.iter_mut().zip(&routes) {
-            esp_soc::uart::uart_pin_input(std::slice::from_mut(&mut uart.0), input, std::slice::from_ref(route));
+            if route.rx_pin != Some(input.pin) { continue; }
+            if route.matches_baud(input.baud) { uart.wire_input(&input.data); }
+            else { uart.0.int_raw |= esp_periph::uart::INT_FRM_ERR; }
         }
     }
     pub fn block_name(block: u32) -> &'static str {
@@ -931,6 +1117,16 @@ impl Peripherals {
                 && self.dport.ram.read(0xc4) & (1 << 11) == 0;
             self.rmt.clock_enabled = self.dport.ram.read(0xc0) & (1 << 9) != 0
                 && self.dport.ram.read(0xc4) & (1 << 9) == 0;
+            for (group, bit) in [17, 20].into_iter().enumerate() {
+                if addr == 0x3ff0_00c4 && v & (1 << bit) != 0 { self.mcpwm[group] = esp_periph::Mcpwm::new([32, 108][group], 9); }
+                self.mcpwm[group].clock_enabled = self.dport.ram.read(0xc0) & (1 << bit) != 0
+                    && self.dport.ram.read(0xc4) & (1 << bit) == 0;
+                // A clocked group drives its six outputs (the matrix's OEN_SEL 0 leaves the enable
+                // to the peripheral); their PWM waveform is reported by `pwm_output`, not synthesized.
+                let enabled = self.mcpwm[group].clock_enabled;
+                for signal in [32, 108][group]..[32, 108][group] + 6 { self.gpio.set_output_signal(signal, false, enabled); }
+            }
+            self.mcpwm_on = self.mcpwm.iter().any(|m| m.clock_enabled);
         }
         if matches!(addr >> 12, 0x3ff00 | 0x3ff59) { self.sync_ledc_outputs(); }
         if matches!(addr, 0x3ff0_00cc | 0x3ff0_00d0) {
@@ -939,6 +1135,16 @@ impl Peripherals {
                 && self.dport.ram.read(0xd0) & (1 << 2) == 0;
         }
         if matches!(addr >> 12, 0x3ff00 | 0x3ff56) { self.sync_rmt_outputs(); }
+    }
+    /// GPIO input edges reach the pulse counter; its interrupt is cached like any optional device's.
+    #[cold]
+    #[inline(never)]
+    fn pcnt_edges(&mut self) -> bool {
+        let before = self.pcnt.irq();
+        self.pcnt.matrix_edges(&mut self.gpio.gpio);
+        let changed = before != self.pcnt.irq();
+        if changed { self.refresh_optional(0x57); }
+        changed
     }
     pub fn tick(&mut self, cycles: u64) -> bool {
         let gpio_before = self.gpio.raw_status();
@@ -953,6 +1159,21 @@ impl Peripherals {
             timer.tick(ticks);
             irq_changed |= before != timer.irq_sources();
         }
+        // Pace queued host bytes. Only when some UART has any (off the hot path); cpu_scale_half() is half reference
+        // ticks per CPU clock (12/6/3/2 = 40/80/160/240 MHz), so this is the current CPU clock.
+        if self.uart.iter().any(|u| u.has_queued()) {
+            let cpu_hz = self.uart_pace_hz();
+            for uart in self.uart.iter_mut() { irq_changed |= uart.advance(cycles, cpu_hz); }
+        }
+        // MCPWM counts APB ticks like LEDC and RMT; its cached source follows the tick.
+        if self.mcpwm_on {
+            for (group, block) in [0x5e, 0x6c].into_iter().enumerate() {
+                if self.mcpwm[group].clock() != Some(ClockDomain::Apb) { continue; }
+                let before = self.mcpwm[group].irq_sources();
+                self.mcpwm[group].tick(ticks);
+                if before != self.mcpwm[group].irq_sources() { self.refresh_optional(block); irq_changed = true; }
+            }
+        }
         let ledc_before = self.ledc.irq_sources();
         let rmt_before = self.rmt.irq_sources();
         if self.ledc.clock() == Some(ClockDomain::Apb) { self.ledc.tick(ticks); }
@@ -961,6 +1182,7 @@ impl Peripherals {
         irq_changed |= rmt_before != self.rmt.irq_sources();
         self.sync_ledc_outputs();
         self.sync_rmt_outputs();
+        if !self.gpio.gpio.input_changes.is_empty() { irq_changed |= self.pcnt_edges(); }
         // Routed PWM/RMT outputs can also change GPIO edge/level interrupts.
         irq_changed | (gpio_before != self.gpio.raw_status())
     }
@@ -1007,6 +1229,14 @@ impl Peripherals {
             *lines = self.dport.cpu_lines(core, &self.with_gpio_sources(core, &all));
         }
     }
+    /// The clock `tick`'s cycles run at for UART pacing (the current CPU clock).
+    fn uart_pace_hz(&self) -> u64 { 480_000_000 / self.cpu_scale_half().max(1) }
+    /// Cycles (of `tick`) until queued host UART input is due, so an idle core is not fast-forwarded past it.
+    pub fn uart_input_deadline(&self) -> Option<u64> {
+        if !self.uart.iter().any(|u| u.has_queued()) { return None; }
+        let hz = self.uart_pace_hz();
+        self.uart.iter().filter_map(|u| u.input_deadline(hz)).min()
+    }
     pub fn cycles_until_timer(&self) -> u32 {
         let mut best = self.rtc.next_deadline().map_or(u64::MAX, |t| t.saturating_sub(1) * 1600);
         for timer in &self.timg {
@@ -1043,7 +1273,9 @@ impl Peripherals {
             return None;
         }
         let matrix = self.gpio.gpio.func_out_sel[pin];
-        let mut pwm = self.ledc.pwm((matrix & 0x1ff) as usize)?;
+        let Some(mut pwm) = self.ledc.pwm((matrix & 0x1ff) as usize) else {
+            return self.mcpwm.iter().find_map(|m| m.output(&self.gpio.gpio, pin as u8));
+        };
         if matrix & (1 << 9) != 0 {
             pwm.1 = 65535 - pwm.1;
         }
@@ -1054,6 +1286,157 @@ impl Peripherals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_reports_eco3_silicon_revision_v3_0() {
+        // ESP-IDF v5.5.4 hal/esp32/efuse_hal.c:16-46: rev1, rev2 and SYSCON_DATE bit 31; 0b111 is v3.
+        let mut p = Peripherals::new([0; 6]);
+        let eco = (p.read32(0x3ff6_607c) >> 31) << 2 | (p.read32(0x3ff5_a014) >> 20 & 1) << 1 | p.read32(0x3ff5_a00c) >> 15 & 1;
+        assert_eq!(eco, 0b111);
+        assert_eq!(p.read32(0x3ff5_a014) >> 24 & 3, 0, "wafer minor version: v3.0, not v3.1");
+        assert_eq!(p.read32(0x3ff6_607c), 0x9604_2000);
+        p.write32(0x3ff6_6000, 0x1234);
+        assert_eq!(p.read32(0x3ff6_6000), 0x1234, "the rest of SYSCON stays register RAM");
+    }
+
+    /// GPIO 2 and 4 reset pulled down (TRM v5.9 Table 6.10-1); `pinMode(INPUT)` (MCU_SEL 2,
+    /// FUN_IE, no pull) leaves them floating, which reads high as on the S3, C3 and C6.
+    #[test]
+    fn clearing_the_reset_pull_down_lets_the_pad_float_high() {
+        let mut p = Peripherals::new([0; 6]);
+        assert_eq!(p.read32(0x3ff4_403c) & 0b10100, 0, "GPIO_IN: GPIO 2 and 4 pulled down");
+        for off in [0x40, 0x48] { p.write32(0x3ff4_9000 + off, 0x2a00); }   // IO_MUX GPIO2, GPIO4
+        assert_eq!(p.read32(0x3ff4_403c) & 0b10100, 0b10100, "GPIO_IN: floating high");
+        p.write32(0x3ff4_9048, 0x2a80);                                        // GPIO4 pulled down again
+        assert_eq!(p.read32(0x3ff4_403c) & 0b10100, 0b00100);
+    }
+
+    /// An IO_MUX write keeps the pad's own output looped back to its input: a rising edge of the
+    /// guest's output latches a rising-edge interrupt (`GPIO_MODE_INPUT_OUTPUT`), on a pad with
+    /// no pull at reset (18), one pulled up (5) and one the ROM leaves alone (13).
+    #[test]
+    fn a_pads_own_output_edge_interrupts_after_an_io_mux_write() {
+        for (pin, mux) in [(18u32, 0x70u32), (5, 0x6c), (13, 0x38)] {
+            let mut p = Peripherals::new([0; 6]);
+            p.write32(0x3ff4_9000 + mux, 0x2a00);                              // MCU_SEL 2, FUN_IE, no pull
+            p.write32(0x3ff4_4088 + 4 * pin, (1 << 7) | (1 << 13));            // PINn: rising edge, INT_ENA
+            p.write32(0x3ff4_4024, 1 << pin);                                  // ENABLE_W1TS
+            p.write32(0x3ff4_400c, 1 << pin);                                  // OUT_W1TC
+            p.write32(0x3ff4_404c, u32::MAX);                                  // STATUS_W1TC
+            p.write32(0x3ff4_4008, 1 << pin);                                  // OUT_W1TS: rising edge
+            assert_eq!(p.read32(0x3ff4_4044) >> pin & 1, 1, "GPIO{pin}: STATUS");
+        }
+    }
+
+    #[test]
+    fn slc_links_are_always_parked_so_the_rom_download_boot_proceeds() {
+        // The ROM's slc_init_attach writes TXLINK_STOP (bit 28) to SLC_0TX_LINK_REG and spins until PARK (bit 31) reads 1.
+        // IDF v5.5.4 soc/esp32/include/soc/slc_reg.h: +0x3c 0RX_LINK, +0x40 0TX_LINK, +0x44 1RX_LINK, +0x48 1TX_LINK.
+        let mut p = Peripherals::new([0; 6]);
+        for reg in [0x3ff5_803c_u32, 0x3ff5_8040, 0x3ff5_8044, 0x3ff5_8048] {
+            assert_ne!(p.read32(reg) & (1 << 31), 0, "{reg:#x} parked before anything is written");
+            p.write32(reg, 1 << 28 | 0x1234);
+            let v = p.read32(reg);
+            assert_ne!(v & (1 << 31), 0, "{reg:#x} still parked after STOP");
+            assert_eq!(v & (0b111 << 28), 0, "{reg:#x}: STOP/START/RESTART are strobes and read back 0");
+            assert_eq!(v & 0xf_ffff, 0x1234, "{reg:#x}: the descriptor address is stored");
+        }
+        p.write32(0x3ff5_8000, 0xdead_beef);
+        assert_eq!(p.read32(0x3ff5_8000), 0xdead_beef, "the rest of the SLC stays register RAM");
+    }
+
+    #[test]
+    fn uart_autobaud_reports_a_sync_pattern_the_roms_formula_turns_into_115200() {
+        // ROM uart_baudrate_detect: waits for UART_RXD_CNT (+0x30) > 127, then divisor*16 = ((high + low) << 3) + 144.
+        let mut p = Peripherals::new([0; 6]);
+        let uart0 = 0x3ff4_0000_u32;
+        assert_eq!(p.read32(uart0 + 0x30), 0, "no edges counted before anything arrives");
+        p.write32(uart0 + 0x18, 0x401); // UART_AUTOBAUD_EN | glitch filter, as the ROM writes it
+        assert_eq!(p.read32(uart0 + 0x30), 0, "enabled but nothing received yet");
+        p.uart[0].host_input(&[0x55; 20]); // esptool's sync pattern
+        assert!(p.read32(uart0 + 0x30) > 127, "enough edges for the ROM to stop waiting");
+        let (low, high) = (p.read32(uart0 + 0x28), p.read32(uart0 + 0x2c));
+        assert_eq!(((low + high) << 3) + 144, 16 * (80_000_000 / 115_200), "the ROM recovers the 115200 divisor");
+        p.write32(uart0 + 0x18, 0); // the ROM disables the detector when it is done
+        assert_eq!(p.read32(uart0 + 0x30), 0);
+    }
+
+    #[test]
+    fn uart_rx_full_interrupt_falls_when_the_fifo_is_read_below_the_threshold() {
+        // The mask ROM's UART interrupt handler services the pair's other UART by reading its FIFO only; the
+        // interrupt must deassert by itself or the ROM's dispatcher re-enters the handler forever.
+        let mut p = Peripherals::new([0; 6]);
+        let uart0 = 0x3ff4_0000_u32;
+        p.write32(uart0 + 0x24, 1); // RXFIFO_FULL_THRHD = 1
+        p.write32(uart0 + 0x0c, 1); // enable RXFIFO_FULL
+        p.uart[0].host_input(&[1, 2, 3]);
+        assert_ne!(p.read32(uart0 + 0x08) & 1, 0, "asserted while bytes are waiting");
+        assert_eq!(p.read32(uart0), 1);
+        assert_ne!(p.read32(uart0 + 0x08) & 1, 0, "still asserted: two bytes remain");
+        assert_eq!(p.read32(uart0), 2);
+        assert_eq!(p.read32(uart0), 3);
+        assert_eq!(p.read32(uart0 + 0x08) & 1, 0, "FIFO drained below the threshold: the interrupt falls on its own");
+        p.uart[0].host_input(&[9]);
+        assert_ne!(p.read32(uart0 + 0x08) & 1, 0, "and re-raises on the next arrival");
+    }
+
+    #[test]
+    fn uart_host_overflow_is_released_at_the_baud_rate_and_nothing_is_lost() {
+        // 300 bytes at 115200 baud: the first 128 fit the FIFO at once, the rest trickle in (10 bits per byte).
+        let mut p = Peripherals::new([0; 6]);
+        let uart0 = 0x3ff4_0000_u32;
+        let data: Vec<u8> = (0..300).map(|i| i as u8).collect();
+        p.uart[0].host_input(&data);
+        assert_eq!(p.uart[0].rx_pending(), 128, "what fits is there at once");
+        let mut got = Vec::new();
+        let per_byte = 480_000_000 / p.cpu_scale_half() * 10 / 115_200; // at the clock tick() paces with
+        p.tick(per_byte * 10); // ten byte times pass with the FIFO still full: nothing more can enter
+        assert_eq!(p.uart[0].rx_pending(), 128);
+        for _ in 0..128 { got.push(p.read32(uart0) as u8); }
+        assert_eq!(p.uart[0].rx_pending(), 0, "the host's bytes are not burst in behind the reads");
+        p.tick(per_byte * 3);
+        assert_eq!(p.uart[0].rx_pending(), 3, "three byte times release three bytes");
+        for _ in 0..40 {
+            p.tick(per_byte * 10);
+            while p.uart[0].rx_pending() > 0 { got.push(p.read32(uart0) as u8); }
+        }
+        assert_eq!(got, data, "every byte arrives, in order");
+    }
+
+    #[test]
+    fn uart_tx_done_can_be_cleared_and_rises_with_the_next_byte() {
+        // ROM uart_tx_wait_idle: INT_CLR |= TX_DONE (0x4000), flush, then spin while INT_RAW & TX_DONE.
+        let mut p = Peripherals::new([0; 6]);
+        let uart0 = 0x3ff4_0000_u32;
+        assert_ne!(p.read32(uart0 + 0x04) & 0x4000, 0, "idle transmitter: TX_DONE raised");
+        p.write32(uart0 + 0x10, 0x4000);
+        assert_eq!(p.read32(uart0 + 0x04) & 0x4000, 0, "cleared, and nothing sent since: the ROM's wait ends");
+        p.write32(uart0, b'A' as u32);
+        assert_ne!(p.read32(uart0 + 0x04) & 0x4000, 0, "the next byte raises it again");
+        p.write32(uart0 + 0x0c, 0x4000);
+        assert_ne!(p.uart[0].irq_sources(), 0, "and it interrupts when enabled");
+        p.write32(uart0 + 0x10, 0x4000);
+        assert_eq!(p.uart[0].irq_sources(), 0, "a clear also takes the interrupt down");
+    }
+
+    #[test]
+    fn rx_drain_with_tx_done_enabled_still_lowers_the_line_and_subword_tx_writes_keep_rx_bytes() {
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = crate::bus::SocBus::new(0, [0; 6]);
+        let uart0 = 0x3ff4_0000u32;
+        b.write32(uart0 + 0x24, 1).unwrap();
+        b.write32(uart0 + 0x0c, 1 | 0x4000).unwrap(); // RXFIFO_FULL and TX_DONE enabled
+        for _ in 0..crate::bus::ENA_HOLD { esp_soc::SocBus::refresh_irq(&mut b); } // past the INT_ENA hold
+        b.write32(uart0 + 0x10, 0x4000).unwrap();     // TX_DONE cleared: only RX can hold the line
+        esp_soc::SocBus::uart_input(&mut b, 0, b"ab");
+        b.write8(uart0, b'Z').unwrap();               // a byte store to the TX FIFO must not pop 'a'
+        b.write32(uart0 + 0x10, 0x4000).unwrap();     // and clear the TX_DONE that store raised
+        assert_eq!(b.read8(uart0), Ok(b'a'));
+        b.irq_dirty = false;
+        assert_eq!(b.read8(uart0), Ok(b'b'));
+        assert_eq!(b.periph.uart[0].irq_sources(), 0);
+        assert!(b.irq_dirty, "the falling line reaches the CPU even with TX_DONE enabled");
+    }
 
     #[test]
     fn classic_factory_mac_includes_rom_crc8() {
@@ -1255,7 +1638,7 @@ mod tests {
             (1 << 7) | (1 << 6) | pin as u32,
         );
         assert_eq!(p.gpio.signal_input(signal), Some(true));
-        p.write32(0x3ff4_9048, 1 << 9);
+        p.write32(0x3ff4_9048, (1 << 12) | (1 << 9)); // FUNC_GPIO4_HSPIHD; function 0 is GPIO here
         assert_eq!(
             p.gpio.signal_input(signal),
             None,
@@ -1335,6 +1718,33 @@ mod tests {
 
         p.write32(0x3ff4_4540, 71 | (1 << 9));
         assert_eq!(p.pwm_output(4).unwrap().1, 49151);
+    }
+
+    /// MCPWM0 with the servo example's settings (PLL_F160M / 2 / 80 = 1 MHz, a 20000-count period,
+    /// 1500 counts high): the compare loads at the first timer wrap, TEZ raises PWM0's source.
+    #[test]
+    fn classic_mcpwm_routes_pwm_and_interrupt_through_gpio_and_dport() {
+        let mut p = Peripherals::new([0; 6]);
+        p.write32(0x3ff4_8070, 1 << 27); // PLL: APB 80 MHz
+        p.write32(0x3ff0_0104 + 4 * SRC_PWM0 as u32, 12);
+        p.write32(0x3ff5_e000, 1);
+        p.write32(0x3ff5_e004, (19999 << 8) | 79);
+        p.write32(0x3ff5_e03c, 1);
+        p.write32(0x3ff5_e040, 1500);
+        p.write32(0x3ff5_e050, 2 | (1 << 4));
+        p.write32(0x3ff5_e008, 2 | (1 << 3));
+        p.write32(0x3ff5_e110, 1 << 3);
+        p.write32(0x3ff4_9048, (2 << 12) | (1 << 9));
+        p.write32(0x3ff4_4540, 32);
+        p.write32(0x3ff4_4024, 1 << 4); // GPIO_ENABLE_W1TS, as IDF's generator setup does
+        assert!(p.pwm_output(4).is_none(), "PWM0's clock is gated");
+        p.write32(0x3ff0_00c0, 1 << 17);
+        assert_eq!(p.pwm_output(4), Some((50.0, 0)));
+        p.tick(4_800_000);
+        assert_eq!(p.pwm_output(4), Some((50.0, 4915)));
+        assert_ne!(p.cpu_lines(0) & (1 << 12), 0);
+        p.write32(0x3ff0_00c4, 1 << 17);
+        assert!(p.pwm_output(4).is_none(), "held in reset");
     }
 
     #[test]

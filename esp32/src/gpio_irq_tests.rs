@@ -154,6 +154,29 @@ fn gpio_irq_level_invalidation_pad_signal_pull_and_rtc() {
     check(&mut p);
 }
 
+/// A released pad takes the level its pull holds it at, the same one an IO_MUX write resolves:
+/// a pull-up wins over a pull-down, and an RTC pad or GPIO 34 and up have no IO_MUX pull, so they
+/// read high. IDF v5.5.5 (as v4.4) io_mux_reg.h: FUN_PD bit 7, FUN_PU bit 8, FUN_IE bit 9;
+/// rtc_io_reg.h: RTC_IO_TOUCH_PAD0_REG 0x94, its MUX_SEL bit 19 (GPIO4).
+#[test]
+fn gpio_release_takes_the_pull_level() {
+    let input = |p: &Peripherals, pin: usize| p.gpio.gpio.input & (1 << pin) != 0;
+    let gpio = (2 << 12) | (1 << 9);
+    for (pin, pulls, rtc, high) in [
+        (4, 0, false, true), (4, 1 << 8, false, true), (4, 1 << 7, false, false), (4, 3 << 7, false, true),
+        (4, 1 << 7, true, true), (36, 1 << 7, false, true),
+    ] {
+        let mut p = Peripherals::new([0; 6]);
+        if rtc { p.write32(0x3ff4_8494, 1 << 19); }
+        mux(&mut p, pin, gpio | pulls);
+        p.gpio.set_input(pin as u8, !high);
+        p.gpio.release_input(pin as u8);
+        assert_eq!(input(&p, pin), high, "GPIO{pin}, pulls {pulls:#x}, RTC {rtc}: released");
+        mux(&mut p, pin, gpio | pulls);
+        assert_eq!(input(&p, pin), high, "GPIO{pin}, pulls {pulls:#x}, RTC {rtc}: the IO_MUX write resolves the same level");
+    }
+}
+
 #[test]
 fn gpio_irq_cached_queries_match_uncached_mixed_trace() {
     let mut p = Peripherals::new([0; 6]);
@@ -276,4 +299,32 @@ fn gpio_irq_restore_takeover_and_live_other_sources() {
     p.all_cpu_lines(&mut lines);
     assert_eq!(lines, [1 << 8; 2]);
     check(&mut p);
+}
+
+#[test]
+fn a_gpio_pad_left_at_function_0_drives_its_pin() {
+    let mut g = ClassicGpio::new();
+    g.write(0x24, 1 << 23); // GPIO_ENABLE_W1TS_REG
+    g.write(0x08, 1 << 23); // GPIO_OUT_W1TS_REG
+    assert_eq!(g.driven(23), Some(true));
+    assert!(g.gpio.changes.contains(&(23, true)));
+}
+
+#[test]
+fn a_pad_whose_function_0_is_not_gpio_stays_undriven_until_function_2() {
+    let mut g = ClassicGpio::new();
+    g.write(0x24, 1 << 15);
+    g.write(0x08, 1 << 15);
+    assert_eq!(g.driven(15), None); // MTDO at function 0, io_mux_reg.h
+    g.write(IOMUX + IOMUX_OFFSETS[15], 2 << 12);
+    assert_eq!(g.driven(15), Some(true));
+}
+
+#[test]
+fn the_shared_router_sees_a_pad_left_at_function_0_as_gpio_before_any_io_mux_write() {
+    let mut g = ClassicGpio::new();
+    g.write(0x24, 1 << 23 | 1 << 15);
+    g.write(0x08, 1 << 23 | 1 << 15);
+    assert_eq!(g.routes().software_output(23), Some(true));
+    assert_eq!(g.routes().software_output(15), None); // MTDO at function 0, io_mux_reg.h
 }

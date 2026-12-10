@@ -1,11 +1,11 @@
 //! ESP32-S3 peripherals. The IP shared with other chips lives in `esp-periph`; here are the
-//! S3-only blocks (interrupt matrix, WiFi MAC, PCNT, GP-SPI, LCD_CAM, EXTMEM, WDEV, regi2c) and
+//! S3-only blocks (interrupt matrix, WiFi MAC, GP-SPI, LCD_CAM, EXTMEM, WDEV, regi2c) and
 //! the `Peripherals` set whose one table (`ENTRIES`) drives dispatch, sources, ticks and deadlines.
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{GpSpi, Ledc, LedcLayout, Mcpwm};
 use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, WriteEffect};
-use esp_periph::sdmmc::{SdDevice, Sdmmc, SdmmcLayout, SLOTS};
-use esp_soc::board::SdSocket;
+use esp_periph::sdmmc::{Sdmmc, SdmmcLayout, SLOTS};
+use esp_periph::usb_otg::{Dwc2, Dwc2Config};
 pub use esp_periph::rmt::RmtDma as Rmt;
 pub use esp_periph::{read_desc, reset_cause_name, Aes, DirtyMem, DmaDesc, Efuse, Gdma, GdmaInCh, GdmaOutCh, Gpio, I2s, RegRam, RmtTxCh, Rsa, RtcCntl, Sha, SpiMem, SystemRegs, Systimer, Timer, TimerGroup, Uart, UartLayout, UsbSerialJtag,
                     APB_HZ, DMA_ADDR_BASE, GDMA_CHANNELS, GDMA_CH_STRIDE, RMT_MEM_WORDS, RST_POWERON, RST_RTCWDT_CPU, RST_RTCWDT_RTC, RST_RTCWDT_SYS, RST_SW_CPU, RST_SW_SYS, RTC_SLOW_HZ, SYSTIMER_HZ, XTAL_HZ};
@@ -19,9 +19,6 @@ pub const SRC_GPIO: usize = 16;
 pub const SRC_UART0: usize = 27;
 pub const SRC_UART1: usize = 28;
 pub const SRC_UART2: usize = 29;
-/// ETS_SDIO_HOST_INTR_SOURCE, the SD/MMC host (IDF v5.5.1 components/soc/esp32s3/include/soc/interrupts.h:48;
-/// v4.4.8 periph_defs.h:88).
-pub const SRC_SDIO_HOST: usize = 30;
 pub const SRC_SPI2: usize = 21;
 /// ETS_SPI3_INTR_SOURCE (IDF v5.5.5 components/soc/esp32s3/include/soc/interrupts.h:41; v4.4.8
 /// components/soc/esp32s3/include/soc/periph_defs.h:81).
@@ -50,6 +47,10 @@ pub const SRC_DMA_IN_CH0: usize = 66;
 pub const SRC_DMA_OUT_CH0: usize = 71;
 pub const SRC_FROM_CPU0: usize = 79;
 pub const SRC_USB_SERIAL_JTAG: usize = 96;
+/// ETS_SDIO_HOST_INTR_SOURCE and ETS_USB_INTR_SOURCE, the USB-OTG core's (IDF v5.5.4
+/// components/soc/esp32s3/include/soc/interrupts.h:48, :54).
+pub const SRC_SDIO_HOST: usize = 30;
+pub const SRC_USB_OTG: usize = 38;
 pub const NUM_SOURCES: usize = 99;
 
 pub const CPU_HZ: u64 = 240_000_000;
@@ -77,169 +78,12 @@ impl IntMatrix {
 pub const SRC_RSA: usize = 76;
 // ------------------------------------------------------------------ WiFi MAC (blocks 0x33/0x34)
 pub const SRC_WIFI_MAC: usize = 0;
-/// The 802.11 MAC the closed `libpp`/`libnet80211` drive. Undocumented by Espressif; the register
-/// layout matches the classic ESP32's as reverse-engineered by esp32-open-mac (0x3ff73000 there,
-/// 0x60033000 here). Modelled from the blob's own accesses — see docs/wifi-plan.md.
-///   TX: 5 slots; slot n has TX_CONFIG at 0xd1c-8n and PLCP0 at 0xd20-8n; PLCP0 = (desc & 0xfffff) | 0x600000,
-///       bits 31:30 start the transmission. Completion: TXQ_STATE_COMPLETE (0xcc8) bit n, cleared via 0xcc4;
-///       DMA_INT_STATUS (0xc48) bit 7, cleared via 0xc4c.
-///   RX: descriptor ring base at 0x088 (dma_list_item: size:12 length:12 _:6 has_data:1 owner:1, packet, next).
-pub struct WifiMac { pub ram: RegRam, pub ram2: RegRam, pub log: bool,
-                     /// TSF: 1 MHz counter (offset applied to the CPU cycle clock), latched into WDEV 0x18/0x1c
-                     pub tsf_offset: i64, pub tsf_latched: u64, pub now_cycles: u64,
-                     /// interrupt events (0xc3c; cleared by writing 0xc40): bit 7 = TX complete, bits 14/24 = RX data (libpp wDev_ProcessFiq)
-                     pub events: u32, pub pwr_events: u32,
-                     /// per-queue completion bitmap (0xca8 bits 10:0, cleared via 0xca4)
-                     pub txq_complete: u32, pub txq_error: u32,
-                     pub tx_pending: Vec<(u8, u32)>,
-                     /// RX descriptor ring: base written by the driver (0x088), the descriptor the hardware fills next, the last one filled
-                     pub rx_base: u32, pub rx_next: u32, pub rx_last: u32,
-                     /// `BASE_RX_DSCR` was written since the last frame went in: the driver may have handed over a
-                     /// fresh list. A stopped receive DMA restarts there (`wifi_rx_deliver`); a running one keeps
-                     /// its pointer, because software rewrites the base on every recycle.
-                     pub rx_handover: bool,
-                     /// the access point, the network and the counts, shared with the other chips
-                     pub link: crate::wifi::StationLink }
-impl Default for WifiMac { fn default() -> Self { Self::new() } }
-
-impl WifiMac {
-    pub fn new() -> Self { WifiMac { ram: RegRam::new(), ram2: RegRam::new(), log: false, tsf_offset: 0, tsf_latched: 0, now_cycles: 0, rx_base: 0, rx_next: 0, rx_last: 0, rx_handover: false, events: 0, pwr_events: 0, txq_complete: 0, txq_error: 0, tx_pending: Vec::new(), link: Default::default() } }
-    pub fn irq(&self) -> bool { self.events != 0 || self.pwr_events != 0 }
-    /// TX queue n has its PLCP0 register at 0xd08 - 8n (hal_mac_txq_enable: (0x0c0067a1 - n) << 3).
-    fn txq_of(off: u32) -> Option<u8> { if off <= 0xd08 && (0xd08 - off).is_multiple_of(8) && (0xd08 - off) / 8 < 16 { Some(((0xd08 - off) / 8) as u8) } else { None } }
-    pub fn read(&mut self, block: u32, off: u32) -> u32 {
-        let v = match (block, off) {
-            (0x33, 0xd14) => self.ram.read(off) | 1,                 // hal_init: writes bit 1, waits for bit 0
-            (0x33, 0xc3c) => self.events,
-            (0x33, 0x088) => self.rx_base & 0xf_ffff, (0x33, 0x08c) => self.rx_next & 0xf_ffff, (0x33, 0x090) => self.rx_last,
-            (0x33, 0xca8) => self.txq_error & 0x7ff,                 // txq state types 0/1 (errors/collisions)
-            (0x33, 0xcb0) => self.txq_complete & 0xf,                    // txq state type 2: completed queues
-            (0x35, 0x118) => self.pwr_events,
-            (0x35, 0x18) => self.tsf_latched as u32,
-            (0x35, 0x1c) => (self.tsf_latched >> 32) as u32,
-            (0x35, 0x128) => self.ram2.read(off),
-            (0x33, _) => self.ram.read(off),
-            (_, _) => self.ram2.read(off),
-        };
-        if self.log { eprintln!("[wifi] rd {:#x}+{:#05x} -> {:#010x}", block, off, v); }
-        v
-    }
-    pub fn write(&mut self, block: u32, off: u32, v: u32) {
-        if self.log { eprintln!("[wifi] wr {:#x}+{:#05x} <- {:#010x}", block, off, v); }
-        match (block, off) {
-            (0x33, 0xc40) => { self.events &= !v; }
-            (0x33, 0x088) => {
-                // BASE_RX_DSCR: the head of the receive list. Software rewrites it whenever it recycles
-                // descriptors, so this must not rewind a running DMA — doing so re-delivers into descriptors
-                // the stack has already moved past. It is also how software hands the DMA a fresh list, and
-                // `wifi_rx_deliver` takes it there only once the DMA has stopped, because the descriptor it
-                // wants is not usable (Arduino-ESP32 arms four at a time and writes the base of the
-                // next list while the last frame of the current one is still being processed).
-                // Inferred from the 5.1 blob's register writes under emulation, not from a public header:
-                // the latch is cleared by the next frame that goes in, so the rule assumes the driver
-                // publishes the base after the current list is exhausted (see docs/decisions.md).
-                self.rx_base = DMA_ADDR_BASE | (v & 0xf_ffff);
-                self.rx_handover = true;
-                if self.rx_next == 0 { self.rx_next = self.rx_base; }
-                self.ram.write(off, v);
-            }
-            (0x33, 0x084) => {
-                // DSCR_RELOAD: software has appended recycled descriptors and asks the hardware to
-                // re-read the chain.
-                // Measured against the blob: rewinding here makes every second frame land in a
-                // descriptor the stack has moved past, and it is recycled instead of indicated. The
-                // hardware keeps its own pointer; base only matters once the ring has run dry.
-                if v & 1 != 0 && self.rx_next == 0 { self.rx_next = self.rx_base; }
-                self.ram.write(off, v & !1);
-            }
-            (0x35, 0x11c) => { self.pwr_events &= !v; }
-            (0x35, 0x0c) => {
-                let now = (self.now_cycles / (CPU_HZ / 1_000_000)) as i64;
-                if v & 3 != 0 { self.tsf_latched = (now + self.tsf_offset) as u64; }                              // latch
-                if v & (1 << 4) != 0 { let set = (self.ram2.read(0x10) as u64) | ((self.ram2.read(0x14) as u64) << 32); self.tsf_offset = set as i64 - now; }   // load
-                self.ram2.write(off, v);
-            }
-            (0x33, 0xca4) => { self.txq_error &= !(v & 0x7ff); }
-            (0x33, 0xcac) => { self.txq_complete &= !(v & 0xf); }
-            (0x33, o) if Self::txq_of(o).is_some() => {                                   // MAC_TX_PLCP0[queue]
-                self.ram.write(off, v);
-                if v & (1 << 31) != 0 { let q = Self::txq_of(o).unwrap(); self.tx_pending.push((q, DMA_ADDR_BASE | (v & 0xf_ffff))); }
-            }
-            (0x33, _) => self.ram.write(off, v),
-            (_, _) => self.ram2.write(off, v),
-        }
-    }
-    /// Hardware finished sending the frame in `queue`.
-    pub fn tx_done(&mut self, queue: u8) {
-        self.txq_complete |= 1 << queue; self.events |= 1 << 7;
-        let o = 0xd08 - 8 * queue as u32; let v = self.ram.read(o); self.ram.write(o, v & !(3 << 30));
-        // result word (hal_mac_get_txq_pmd): bits 15:12 = status code, 0 = success (3 would trap the blob)
-        let r = 0x320 - 76 * queue as u32; let w = self.ram2.read(r); self.ram2.write(r, w & !(0xf << 12));
-    }
-}
+/// The 802.11 MAC, shared with the C3 (`esp_soc::wifi::WifiMac`).
+pub use crate::wifi::WifiMac;
 
 // ------------------------------------------------------------------ PCNT (pulse counter)
-/// Four units, two channels each: a signal input counts on rising/falling edges (mode 0 ignore,
-/// 1 increment, 2 decrement) and a control input modifies that (hctrl/lctrl mode 0 keep, 1 invert,
-/// 2 disable). Inputs arrive through the GPIO matrix (signals 33 + 4*unit .. 36 + 4*unit).
-/// Counters are 16-bit signed; high/low limits, thresholds and zero crossings raise the unit's interrupt.
-pub struct Pcnt { pub conf: [[u32; 3]; 4], pub cnt: [i16; 4], pub status: [u32; 4], pub int_raw: u32, pub int_ena: u32, pub ctrl: u32, ram: RegRam, pub events: u64 }
-impl Default for Pcnt { fn default() -> Self { Self::new() } }
-
-impl Pcnt {
-    pub fn new() -> Self { Pcnt { conf: [[0; 3]; 4], cnt: [0; 4], status: [0; 4], int_raw: 0, int_ena: 0, ctrl: 0, ram: RegRam::new(), events: 0 } }
-    pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
-    pub fn read(&self, off: u32) -> u32 {
-        match off {
-            0x00..=0x2c => { let u = (off / 12) as usize; self.conf[u][((off % 12) / 4) as usize] }
-            0x30..=0x3c => self.cnt[((off - 0x30) / 4) as usize] as u16 as u32,
-            0x40 => self.int_raw, 0x44 => self.int_raw & self.int_ena, 0x48 => self.int_ena,
-            0x50..=0x5c => self.status[((off - 0x50) / 4) as usize],
-            0x60 => self.ctrl, 0xfc => 0x1912_0400,
-            _ => self.ram.read(off),
-        }
-    }
-    pub fn write(&mut self, off: u32, v: u32) {
-        match off {
-            0x00..=0x2c => { let u = (off / 12) as usize; self.conf[u][((off % 12) / 4) as usize] = v; }
-            0x48 => self.int_ena = v, 0x4c => self.int_raw &= !v,
-            0x60 => { self.ctrl = v; for u in 0..4 { if v & (1 << (2 * u)) != 0 { self.cnt[u] = 0; } } }
-            _ => self.ram.write(off, v),
-        }
-    }
-    /// A GPIO input changed: `sig(idx)` gives the level of matrix input signal `idx` (None = not routed).
-    pub fn gpio_edge(&mut self, pin: u8, level: bool, sig: &dyn Fn(u32) -> Option<(u8, bool)>) {
-        for u in 0..4 {
-            if self.ctrl & (1 << (2 * u)) != 0 || self.ctrl & (1 << (2 * u + 1)) != 0 { continue; }   // reset held / paused
-            let conf0 = self.conf[u][0];
-            for ch in 0..2u32 {
-                let Some((sp, _)) = sig(33 + 4 * u as u32 + ch) else { continue };
-                if sp != pin { continue; }
-                let sh = 16 + 8 * ch;
-                let mode = if level { (conf0 >> (sh + 2)) & 3 } else { (conf0 >> sh) & 3 };          // pos_mode / neg_mode
-                let mut delta: i32 = match mode { 1 => 1, 2 => -1, _ => 0 };
-                if delta != 0 {
-                    let ctrl_level = sig(35 + 4 * u as u32 + ch).is_none_or(|(_, l)| l);
-                    let cm = if ctrl_level { (conf0 >> (sh + 4)) & 3 } else { (conf0 >> (sh + 6)) & 3 };   // hctrl / lctrl
-                    match cm { 1 => delta = -delta, 2 => delta = 0, _ => {} }
-                }
-                if delta != 0 { self.count(u, delta); }
-            }
-        }
-    }
-    fn count(&mut self, u: usize, delta: i32) {
-        let conf0 = self.conf[u][0]; let conf1 = self.conf[u][1]; let conf2 = self.conf[u][2];
-        let old = self.cnt[u] as i32; let mut new = old + delta;
-        let mut ev = 0u32;
-        if conf0 & (1 << 12) != 0 && new >= (conf2 & 0xffff) as i16 as i32 { ev |= 1 << 5; new = 0; }         // h_lim
-        if conf0 & (1 << 13) != 0 && new <= (conf2 >> 16) as i16 as i32 { ev |= 1 << 4; new = 0; }             // l_lim
-        if conf0 & (1 << 14) != 0 && new == (conf1 & 0xffff) as i16 as i32 { ev |= 1 << 3; }                   // thres0
-        if conf0 & (1 << 15) != 0 && new == (conf1 >> 16) as i16 as i32 { ev |= 1 << 2; }                      // thres1
-        if conf0 & (1 << 11) != 0 && new == 0 && old != 0 { ev |= if delta > 0 { 1 } else { 2 }; }             // zero (mode: 1 from negative, 2 from positive)
-        self.cnt[u] = new as i16; self.events += 1;
-        if ev != 0 { self.status[u] = ev; self.int_raw |= 1 << u; }
-    }
-}
+/// Four units on matrix signals 33 + 4*unit .. 36 + 4*unit (`esp_periph::pcnt`).
+pub use esp_periph::{Pcnt, PcntLayout};
 
 // ------------------------------------------------------------------ LCD_CAM (camera side)
 /// LCD_CAM captures sensor frames through GDMA trigger 5 while CAM_START is set.
@@ -375,18 +219,6 @@ impl Device for IntMatrix {
     fn read(&mut self, off: u32) -> u32 { IntMatrix::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { IntMatrix::write(self, off, v); WriteEffect::INTMAP }
 }
-/// The MAC spans blocks 0x33..0x35; the table mounts it three times with `delta` = block index << 12.
-impl Device for WifiMac {
-    fn read(&mut self, off: u32) -> u32 { WifiMac::read(self, 0x33 + (off >> 12), off & 0xfff) }
-    fn write(&mut self, off: u32, v: u32) -> WriteEffect { WifiMac::write(self, 0x33 + (off >> 12), off & 0xfff, v); WriteEffect::NONE }
-    fn irq_sources(&self) -> u64 { self.irq() as u64 }
-    fn debug(&mut self, on: bool) { self.log = on; }
-}
-impl Device for Pcnt {
-    fn read(&mut self, off: u32) -> u32 { Pcnt::read(self, off) }
-    fn write(&mut self, off: u32, v: u32) -> WriteEffect { Pcnt::write(self, off, v); WriteEffect::NONE }
-    fn irq_sources(&self) -> u64 { self.irq() as u64 }
-}
 impl Device for LcdCam {
     fn read(&mut self, off: u32) -> u32 { LcdCam::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { LcdCam::write(self, off, v); WriteEffect::NONE }
@@ -459,17 +291,23 @@ pub struct Peripherals {
     pub intmatrix_dirty: bool,
     pub ledc: Ledc,
     pub mcpwm: [Mcpwm; 2],
-    /// the SD/MMC host at DR_REG_SDMMC_BASE 0x60028000 (IDF v5.5.1 register/soc/reg_base.h:43; v4.4.8
-    /// soc.h:78), the socket of each card on its bus, and the bus time carried over guest reboots
-    pub sdmmc: Sdmmc,
-    pub sd_sockets: Vec<SdSocket>,
-    sd_ns_base: u64,
+    /// the full-speed USB-OTG core (DR_REG_USB_BASE 0x60080000: `USB0` and `USB_DWC` in IDF
+    /// v5.5.4 components/soc/esp32s3/ld/esp32s3.peripherals.ld) and the cable to a host, if one
+    /// is attached
+    pub usb_otg: Box<Dwc2>,
+    /// the SD/MMC host (DR_REG_SDMMC_BASE 0x60028000, IDF v5.5.4
+    /// components/soc/esp32s3/register/soc/reg_base.h:43) and the card on its bus
+    pub sdmmc: Box<Sdmmc>,
+    /// CPU cycles before this peripheral set was built: the card's time runs on through a chip reset
+    pub sd_cycle_base: u64,
 }
 
-/// GPIO matrix signals of the SD/MMC host, slot 0 and slot 1 (IDF v5.5.1
-/// components/soc/esp32s3/include/soc/gpio_sig_map.h:312-361; v4.4.8 gpio_sig_map.h:320-369):
-/// SDHOST_CCLK_OUT_n, SDHOST_CARD_DETECT_N_n and SDHOST_CARD_WRITE_PRT_n. The S3 has no IO MUX
-/// function for them (SOC_SDMMC_USE_GPIO_MATRIX, soc_caps.h:576).
+/// The USB-OTG and SDMMC blocks, whose entries in the table below are optional.
+pub const USB_OTG_BLOCK: u32 = 0x80;
+pub const SDMMC_BLOCK: u32 = 0x28;
+/// GPIO matrix signals of the SDMMC host per slot: the card clock output, the card-detect and
+/// write-protect inputs (IDF v5.5.4 components/soc/esp32s3/include/soc/gpio_sig_map.h:312-314,
+/// :355-361). The S3 has no IO MUX function for SDMMC: every SD pin goes through the matrix.
 pub const SIG_SDHOST_CCLK_OUT: [u32; SLOTS] = [172, 173];
 pub const SIG_SDHOST_CARD_DETECT_N: [usize; SLOTS] = [194, 195];
 pub const SIG_SDHOST_CARD_WRITE_PRT: [usize; SLOTS] = [196, 197];
@@ -508,7 +346,6 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x41 "LCD_CAM" (lcd_cam) => [SRC_LCD_CAM];
     0x24 "SPI2" (spi2) => [SRC_SPI2];
     0x25 "SPI3" (spi3) => [SRC_SPI3];
-    0x28 "SDMMC" optional (sdmmc) => [SRC_SDIO_HOST];
     0x17 "PCNT" (pcnt) => [SRC_PCNT];
     0x33 "WIFI_MAC" (wifi) => [SRC_WIFI_MAC];
     0x34 "WIFI_MAC" alias (wifi) delta 0x1000 => [];
@@ -520,6 +357,8 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x3a "AES" (aes) => [SRC_AES];
     0x3c "RSA" (rsa) => [SRC_RSA];
     0x06 "FE" (fe) @ 0x174..=0x177 => [];
+    0x80 "USB_OTG" optional (usb_otg) => [SRC_USB_OTG];
+    0x28 "SDMMC" optional (sdmmc) => [SRC_SDIO_HOST];
 }
 
 impl DeviceSet for Peripherals {
@@ -533,11 +372,31 @@ impl DeviceSet for Peripherals {
             0xc2 if !write => self.intmatrix.status = self.source_status(),   // INTERRUPT_*_STATUS reads the live sources
             0x35 => self.wifi.now_cycles = self.clock.cycles(),               // TSF timestamps
             0x08 => self.rtc.now_cycles = self.clock.cycles(),                // SENS ADC samples analog sources at this time
-            0x28 => self.sd_inputs(),                                         // card time, CDETECT and WRTPRT
+            SDMMC_BLOCK => self.sdmmc_pre_access(),
             _ => {}
         }
     }
 }
+
+/// IO_MUX_GPIOn_REG after a reset, pin n at index n: FUN_DRV (bits 10-11) and FUN_IE/WPU/WPD
+/// (9/8/7) from the DRV and RST columns of ESP32-S3 TRM v1.8 Table 6.12-1, MCU_SEL 0. GPIO 22-25
+/// have no pad, and GPIO 26 (SPICS1), 47 and 48 read MCU_SEL 1 (the GPIO), as silicon reads them
+/// before the bootloader runs (docs/evidence/io-mux-reset). Two pads follow silicon, not the RST
+/// column: U0TXD (GPIO 43, "4": OE, WPU) reads IE and WPU, and MTCK (GPIO 39, "1*": IE, WPU with
+/// EFUSE_DIS_PAD_JTAG 0) reads IE alone. The ROM then changes the flash and UART0 pads (on U0TXD
+/// it only sets WPU).
+const IO_MUX_RESET: [u32; 49] = [
+    0xb00, 0xa00, 0xa00, 0xa00, 0x800, 0x800, 0x800, 0x800, 0x800, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0x800,
+    0x800, 0xa00, 0xa00, 0xc00, 0xc00, 0x800, 0x800, 0x800, 0x800, 0x800, 0x1b00, 0xb00, 0xb00, 0xb00, 0xb00, 0xb00,
+    0xb00, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xb00, 0xb00, 0xa80, 0xa80, 0x1a00,
+    0x1a00,
+];
+/// IO_MUX_PIN_CTRL after a reset, as silicon reads it: CLK_OUT1 15, CLK_OUT2 15, CLK_OUT3 7 and
+/// SWITCH_PRT_NUM 2 (IDF v5.5.5 io_mux_reg.h:173-180: `PAD_POWER_SWITCH_DELAY`, bits 12-14).
+/// ESP32-S3 TRM v1.8 Register 6.35 gives SWITCH_PRT_NUM 2 and the CLK_OUT fields 0. PAD_POWER_CTRL
+/// (IDF `PAD_POWER_SEL`, bit 15: VDD_SPI for GPIO 33-37 and 47-48) is the ROM's, set per chip:
+/// one board read `0xa7ff`, the other `0x27ff`.
+const PIN_CTRL_RESET: u32 = 0x27ff;
 
 impl Peripherals {
     /// CPU cycles since this peripheral set was built.
@@ -545,15 +404,74 @@ impl Peripherals {
     pub fn new(mac: [u8; 6]) -> Self {
         Peripherals {
             usb: UsbSerialJtag::new(CPU_HZ), uart: [Uart::new(UartLayout::S3), Uart::new(UartLayout::S3), Uart::new(UartLayout::S3)], systimer: Systimer::new(),
-            timg: [TimerGroup::new(), TimerGroup::new()], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
+            timg: [TimerGroup::new(), TimerGroup::new()], intmatrix: IntMatrix::new(), gpio: Gpio::new().with_reset_pads(&IO_MUX_RESET), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
             efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
-            i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new(), spi3: GpSpi::with_host(3), pcnt: Pcnt::new(), wifi: WifiMac::new(), fe: FeIq { word: 0 },
+            i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new().diverting_dma_rx(), spi3: GpSpi::with_host(3).diverting_dma_rx(), pcnt: Pcnt::new(PcntLayout::S3), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
             aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
-            io_mux: RegRam::new(), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
+            io_mux: esp_periph::gpio::io_mux_at_reset(PIN_CTRL_RESET, &IO_MUX_RESET), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
             clock: Self::new_clock(),
             spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
-            sdmmc: Sdmmc::new(SdmmcLayout::Esp32), sd_sockets: Vec::new(), sd_ns_base: 0,
+            usb_otg: Self::new_usb_otg(), sdmmc: Box::new(Sdmmc::new(SdmmcLayout::Esp32)), sd_cycle_base: 0,
         }
+    }
+
+    /// The core starts without the PHY: at reset the internal PHY serves USB-Serial-JTAG. Boxed, as
+    /// is the SDMMC host, so that unused they add a pointer, not their registers, to the set.
+    fn new_usb_otg() -> Box<Dwc2> { let mut d = Box::new(Dwc2::new(Dwc2Config::esp32s3_fs(CPU_HZ))); d.set_phy(false); d }
+
+    /// Which controller the internal USB PHY serves: true for USB-OTG, false for USB-Serial-JTAG.
+    /// RTC_CNTL_USB_CONF.SW_HW_USB_PHY_SEL (bit 20) hands the choice to SW_USB_PHY_SEL (bit 19),
+    /// otherwise eFuse USB_PHY_SEL (EFUSE_RD_REPEAT_DATA1 bit 25) makes it; IDF v5.5.4
+    /// components/soc/esp32s3/register/soc/rtc_cntl_reg.h:3071-3077, efuse_reg.h:510-516, and
+    /// hal/esp32s3/include/hal/usb_wrap_ll.h:56-67 (`usb_wrap_ll_phy_enable_external`, which
+    /// TinyUSB's PHY setup calls with `false`).
+    pub fn usb_phy_to_otg(&self) -> bool {
+        let conf = self.rtc.ram.read(0x120);
+        if conf & (1 << 20) != 0 { conf & (1 << 19) != 0 } else { self.efuse.read(0x34) & (1 << 25) != 0 }
+    }
+
+    /// Give the internal PHY to the controller that has it now: the OTG core reaches the cable
+    /// when it has the PHY and USB_WRAP_OTG_CONF.PHY_SEL (bit 2, usb_wrap_reg.h:130-135) does not
+    /// pick an external one; USB-Serial-JTAG loses its host (no more SOFs) while the OTG core
+    /// has the PHY.
+    pub fn route_usb_phy(&mut self) {
+        let otg = self.usb_phy_to_otg();
+        let wrap = self.misc.generic.get(&0x39).map_or(0, |r| r.read(0));
+        self.usb_otg.set_phy(otg && wrap & (1 << 2) == 0);
+        self.usb.connected = !otg;
+    }
+
+    /// A GPIO matrix input signal's level: the pin IN_SEL names, or the constant inputs 0x38
+    /// (one) and 0x3C (zero, the reset value), inverted by IN_INV_SEL (bit 6) (IDF v5.5.4
+    /// components/soc/esp32s3/include/soc/gpio_pins.h:13-14).
+    fn matrix_input(&self, signal: usize) -> bool {
+        let sel = self.gpio.func_in_sel[signal];
+        let level = match sel & 0x3f { 0x38 => true, 0x3c => false, p => self.gpio.level(p as u8) };
+        level ^ (sel & 0x40 != 0)
+    }
+
+    /// The card is on the first slot whose clock the GPIO matrix puts on a pad: the S3 routes
+    /// SD through the matrix to whatever pins the firmware chose, so the card follows them.
+    pub fn sd_routes(&self) -> [Option<usize>; SLOTS] {
+        let mut r = [None; SLOTS];
+        if self.sdmmc.devices.is_empty() { return r; }
+        let pins = &self.gpio.func_out_sel[..self.gpio.pins as usize];
+        if let Some(slot) = (0..SLOTS).find(|&s| pins.iter().any(|&sel| sel & 0x1ff == SIG_SDHOST_CCLK_OUT[s])) { r[slot] = Some(0); }
+        r
+    }
+
+    /// Before an SDMMC access: emulated time for the card, the slots' routes, and CDETECT and
+    /// WRTPRT from the card-detect and write-protect signals of the matrix (IDF's driver ties
+    /// them to constant inputs when the board has no such pin: esp_driver_sdmmc/src/sdmmc_host.c).
+    /// Out of line, so that `pre_access` stays small enough to inline into every register access.
+    #[cold]
+    #[inline(never)]
+    fn sdmmc_pre_access(&mut self) {
+        self.sdmmc.now_ns = ((self.sd_cycle_base + self.clock.cycles()) as u128 * 1_000_000_000 / CPU_HZ as u128) as u64;
+        self.sdmmc.route = self.sd_routes();
+        let (cd, wp) = (0..SLOTS).fold((0, 0), |(cd, wp), s| (cd | (self.matrix_input(SIG_SDHOST_CARD_DETECT_N[s]) as u32) << s, wp | (self.matrix_input(SIG_SDHOST_CARD_WRITE_PRT[s]) as u32) << s));
+        self.sdmmc.card_detect_n = cd;
+        self.sdmmc.write_protect = wp;
     }
 
     pub fn block_name_pub(block: u32) -> String { Self::block_name(block).to_string() }
@@ -563,7 +481,7 @@ impl Peripherals {
             0x0b => "HINF", 0x0c => "UHCI1", 0x0f => "I2S0", 0x10 => "UART1", 0x11 => "BT", 0x13 => "I2C0", 0x14 => "UHCI0", 0x15 => "SLCHOST", 0x16 => "RMT", 0x17 => "PCNT",
             0x18 => "SLC", 0x19 => "LEDC", 0x1c => "NRX", 0x1d => "BB", 0x1e => "PWM0", 0x1f => "TIMG0", 0x20 => "TIMG1", 0x21 => "RTC_SLOWMEM", 0x23 => "SYSTIMER",
             0x24 => "SPI2", 0x25 => "SPI3", 0x26 => "APB_CTRL", 0x27 => "I2C1", 0x28 => "SDMMC", 0x2a => "PERI_BACKUP", 0x2b => "TWAI", 0x2c => "PWM1", 0x2d => "I2S1", 0x2e => "UART2", 0x33 => "WIFI_MAC", 0x34 => "WIFI_MAC2", 0x35 => "WDEV", 0x0e => "I2C_MST",
-            0x38 => "USB_SERIAL_JTAG", 0x39 => "USB_WRAP", 0x3a => "AES", 0x3b => "SHA", 0x3c => "RSA", 0x3d => "DS", 0x3e => "HMAC", 0x3f => "GDMA", 0x40 => "APB_SARADC", 0x41 => "LCD_CAM",
+            0x38 => "USB_SERIAL_JTAG", 0x39 => "USB_WRAP", 0x3a => "AES", 0x3b => "SHA", 0x3c => "RSA", 0x3d => "DS", 0x3e => "HMAC", 0x3f => "GDMA", 0x40 => "APB_SARADC", 0x41 => "LCD_CAM", 0x80 => "USB_OTG",
             0xc0 => "SYSTEM", 0xc1 => "SENSITIVE", 0xc2 => "INTERRUPT", 0xc4 => "EXTMEM", 0xc5 => "MMU", 0xce => "ASSIST_DEBUG", 0xcf => "ASSIST_DEBUG2", 0xd0 => "WCL",
             _ => "?",
         }
@@ -607,19 +525,34 @@ impl Peripherals {
             for (group, bit) in [17, 20].iter().enumerate() { if v & (1 << bit) != 0 { self.mcpwm[group] = Mcpwm::new(160 + group as u32 * 6, 9); } }
         }
         let fx = mmio::write32(self, addr, v);
+        if matches!(addr, 0x6000_8120 | 0x6003_9000 | 0x600c_0020 | 0x600c_0024) { self.usb_sd_control(addr, v); }
         if fx.contains(WriteEffect::SPI_EXEC) { self.spi_exec = true; }
         if fx.contains(WriteEffect::INTMAP) { self.intmatrix_dirty = true; }
         // ESP-IDF v5.5.4 soc/system_reg.h: PERIP_CLK_EN1/RST_EN1 LCD_CAM bit 8.
         if addr == PERIPH_BASE + 0xc001c || addr == PERIPH_BASE + 0xc0024 {
             self.lcd_cam.set_clock_enabled(self.system.read(0x1c) & (1 << 8) != 0 && self.system.read(0x24) & (1 << 8) == 0);
         }
-        // SYSTEM_PERIP_RST_EN1.SDIO_HOST_RST, bit 7 (IDF v5.5.1 soc/system_reg.h:580-585; v4.4.8
-        // system_reg.h:590): sdmmc_ll_reset_register pulses it. The card stays in its socket.
-        if addr == PERIPH_BASE + 0xc0024 && v & (1 << 7) != 0 { self.sdmmc.reset_registers(); self.refresh_optional(0x28); }
         if addr == PERIPH_BASE + 0xc0018 || addr == PERIPH_BASE + 0xc0020 {
             for (group, bit) in [17, 20].iter().enumerate() { self.mcpwm[group].clock_enabled = self.system.read(0x18) & (1 << bit) != 0 && self.system.read(0x20) & (1 << bit) == 0; }
             self.ledc.clock_enabled = self.system.read(0x18) & (1 << 11) != 0 && self.system.read(0x20) & (1 << 11) == 0;
             for block in [0x19, 0x1e, 0x2c] { self.refresh_optional(block); }
+        }
+    }
+
+    /// The registers outside the two blocks that control them: RTC_CNTL_USB_CONF and
+    /// USB_WRAP_OTG_CONF move the internal PHY between the two USB controllers;
+    /// SYSTEM_PERIP_RST_EN0.USB_RST (bit 23) holds the OTG core in reset, PERIP_RST_EN1.SDIO_HOST_RST
+    /// (bit 7) the SDMMC host (IDF v5.5.4 components/soc/esp32s3/register/soc/system_reg.h:416-418,
+    /// :580-582). SDIO_HOST_RST's silicon default is 1, but the model's PERIP_RST_EN1 reads 0 at
+    /// reset, so the host starts released; IDF sets and clears the bit before use
+    /// (`sdmmc_ll_reset_register`, hal/esp32s3/include/hal/sdmmc_ll.h:123-124).
+    #[cold]
+    #[inline(never)]
+    fn usb_sd_control(&mut self, addr: u32, v: u32) {
+        match addr {
+            0x600c_0020 => { self.usb_otg.set_reset(v & (1 << 23) != 0); Dispatch::refresh_optional(self, USB_OTG_BLOCK); }
+            0x600c_0024 => { self.sdmmc.set_reset(v & (1 << 7) != 0); Dispatch::refresh_optional(self, SDMMC_BLOCK); }
+            _ => self.route_usb_phy(),
         }
     }
 
@@ -647,16 +580,7 @@ impl Peripherals {
         let mut irq_changed = Dispatch::tick(self, cycles);
         if !self.gpio.input_changes.is_empty() {
             let before = self.pcnt.irq();
-            let gpio = &mut self.gpio;
-            let input = gpio.input;
-            let selections = &gpio.func_in_sel;
-            let sig = |idx: u32| -> Option<(u8, bool)> {
-                let sel = *selections.get(idx as usize)?;
-                if sel & 0x80 == 0 { return None; }                       // not routed through the matrix
-                let pin = (sel & 0x3f) as u8; if pin >= 49 { return None; }
-                let lvl = (input >> pin) & 1 != 0; Some((pin, lvl ^ (sel & 0x40 != 0)))
-            };
-            for (pin, level) in gpio.input_changes.drain(..) { self.pcnt.gpio_edge(pin, level, &sig); }
+            self.pcnt.matrix_edges(&mut self.gpio);
             irq_changed |= before != self.pcnt.irq();
         }
         irq_changed
@@ -696,55 +620,6 @@ impl Peripherals {
             if st[src / 32] & (1 << (src % 32)) != 0 { let n = self.intmatrix.map[core][src]; if n < 32 { lines |= 1 << n; } }
         }
         lines
-    }
-    /// Emulated time on the SD bus, in nanoseconds since power-on; a guest reboot keeps it running.
-    pub(crate) fn sd_now_ns(&self) -> u64 { self.sd_ns_base + (self.clock.cycles() as u128 * 1_000_000_000 / CPU_HZ as u128) as u64 }
-    pub(crate) fn keep_sd_bus(&mut self, old: &mut Peripherals) {
-        self.sdmmc.devices = std::mem::take(&mut old.sdmmc.devices);
-        self.sdmmc.stats = old.sdmmc.stats;
-        self.sd_sockets = std::mem::take(&mut old.sd_sockets);
-        self.sd_ns_base = old.sd_now_ns();
-    }
-    /// The level an input signal reaches the SD/MMC host with: FUNCn_IN_SEL bits 5:0 pick a pad or
-    /// a constant, GPIO_MATRIX_CONST_ONE_INPUT 0x38 or GPIO_MATRIX_CONST_ZERO_INPUT 0x3C (IDF v5.5.1
-    /// components/soc/esp32s3/include/soc/gpio_pins.h:13-14; v4.4.8 gpio_pins.h:22-23); bit 6 inverts.
-    fn sd_signal(&self, sig: usize) -> bool {
-        let v = self.gpio.func_in_sel[sig];
-        // GPIO_SIG194..197_IN_SEL selects the matrix (IDF v5.5.1 register/soc/gpio_reg.h:6550-6615;
-        // v4.4.8 gpio_reg.h has the same bit). Without a matrix route the model supplies low.
-        if v & esp_soc::pins::ChipPins::S3.input_select == 0 { return false; }
-        let level = match v & 0x3f { 0x38 => true, 0x3c => false, pin => self.gpio.input >> pin & 1 != 0 };
-        level ^ (v & 0x40 != 0)
-    }
-    /// Before an SDMMC register access: the time the cards see, and CDETECT and WRTPRT from the
-    /// matrix. sdmmc_host_init_slot ties a missing card detect to constant 0 (present) and a
-    /// missing write protect to constant 1 inverted (not protected).
-    fn sd_inputs(&mut self) {
-        self.sdmmc.now_ns = self.sd_now_ns();
-        let (mut cd, mut wp) = (0, 0);
-        for s in 0..SLOTS {
-            cd |= (self.sd_signal(SIG_SDHOST_CARD_DETECT_N[s]) as u32) << s;
-            wp |= (self.sd_signal(SIG_SDHOST_CARD_WRITE_PRT[s]) as u32) << s;
-        }
-        (self.sdmmc.card_detect_n, self.sdmmc.write_protect) = (cd, wp);
-    }
-    /// Which card each SDMMC slot reaches. Both slots go through the GPIO matrix: a card is on
-    /// slot n while its socket's CLK pad is a GPIO (IO_MUX function 1) driving SDHOST_CCLK_OUT_n.
-    pub fn sd_routes(&self) -> [Option<usize>; SLOTS] {
-        let routes = esp_soc::pins::ChipPins::S3.routes(&self.gpio, &self.io_mux);
-        let mut r = [None; SLOTS];
-        for (i, socket) in self.sd_sockets.iter().enumerate() {
-            for (slot, &sig) in SIG_SDHOST_CCLK_OUT.iter().enumerate() { if routes.matrix_output(socket.clk as usize, sig) { r[slot] = Some(i); } }
-        }
-        r
-    }
-    /// Put a card in `socket`, in place of one already there.
-    pub fn attach_sd(&mut self, socket: SdSocket, mut dev: Box<dyn SdDevice>) {
-        dev.set_log(self.sdmmc.logging());
-        match self.sd_sockets.iter().position(|&s| s == socket) {
-            Some(i) => self.sdmmc.devices[i] = dev,
-            None => { self.sdmmc.attach(dev); self.sd_sockets.push(socket); }
-        }
     }
     /// SYSTEM_CORE_1_CONTROL_0: (clkgate_en, reseting, runstall)
     pub fn core1_control(&self) -> (bool, bool, bool) { let v = self.system.ram.read(0); (v & 2 != 0, v & 4 != 0, v & 1 != 0) }

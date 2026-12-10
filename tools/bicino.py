@@ -35,7 +35,7 @@ LIMITATIONS = [
     STORAGE["no-card-substitution"],
     "Virtual BLE controller; a real phone uses the optional macOS BLE bridge.",
     "AXP2101, RTC, TCA9554 and codec initialization stubs; no power/reset fidelity.",
-    "No GPS or IMU; single-contact touch only. Screen is the mounted Bicino orientation.",
+    "No GPS; the QMI8658 IMU is at rest; scripted touch drives one contact. Screen is the mounted Bicino orientation.",
     "Timing is emulator wall time, not physical ESP32 performance or battery consumption.",
 ]
 
@@ -236,7 +236,7 @@ def new_output():
 
 
 def command_for(args, firmware, rom, output, manifest, storage):
-    command = [str(ROOT / "target/release/esp32sim"), "--board", "waveshare-amoled175", "--boot", "rom",
+    command = [str(ROOT / "target/release/esp32sim"), "--board", "bicino-175", "--boot", "rom",
                "--rom", str(rom), "--flash-mb", "16", "--psram-mb", "8",
                "--bootloader", str(firmware / "bootloader.bin"), "--ptable", str(firmware / "partitions.bin"),
                "--app", str(firmware / "firmware.bin"), "--elf", str(firmware / "firmware.elf"), "--ble",
@@ -296,7 +296,7 @@ def capture_run(args, storage, card_fds):
         screen = {"error": str(error)}
     if args.script and re.search(r"^\s*[\d.]+\s+touch\s", args.script.read_text(), re.MULTILINE):
         # A scripted touch counts once the firmware has read the CST9217 packet reporting it.
-        contacts = re.search(r"touch_contact_reads=(\d+)", diagnostics)
+        contacts = re.search(r"touch_contact_reports=(\d+)", diagnostics)
         checks["touch_contact_read"] = bool(contacts) and int(contacts.group(1)) > 0
     if storage["mode"] == "sd-card":
         checks.update(sd_checks(serial, storage))

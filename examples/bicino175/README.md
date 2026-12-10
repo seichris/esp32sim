@@ -135,8 +135,8 @@ The guest's storage is one of three explicit modes, recorded as `storage` in
 | `sd-card` | `--sd-image card.img` | the real SDMMC driver and FatFs on a modelled card in the board's socket |
 | `sd-card` | `--sd-image-rw card.img` | the same SD socket with writes saved to the local image |
 
-The card sits in the 1.75-inch board's one-bit socket (CLK 2, CMD 1, D0 3) behind
-the ESP32-S3 SD/MMC host. With `--sd-image`, guest writes stay in memory, so
+The card sits behind the ESP32-S3 SD/MMC host on the slot whose clock the
+firmware routes to a pad (the 1.75-inch board's one-bit socket: CLK 2, CMD 1, D0 3). With `--sd-image`, guest writes stay in memory, so
 the image file and its hash never change. `--debug sdmmc` logs commands into
 `emulator.log`. The fixture checks count block reads using the manifest's
 sector locations.

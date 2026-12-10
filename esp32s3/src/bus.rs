@@ -41,28 +41,6 @@ const _: () = {
     assert!(DBUS_LOW.is_multiple_of(16) && IBUS_LOW.is_multiple_of(16));
 };
 
-/// What the SD/MMC host's IDMAC reaches: internal SRAM at its data-bus addresses. The S3 lacks
-/// SOC_SDMMC_PSRAM_DMA_CAPABLE (IDF v5.5.1 components/soc/esp32s3/include/soc/soc_caps.h:571-581),
-/// so the IDF driver hands the host internal buffers only; any other address is a bus error
-/// (FBE). Writes are collected for the code-page versions.
-struct SdmmcDram<'a> { sram: &'a mut [u8], written: Vec<(usize, usize)> }
-impl SdmmcDram<'_> {
-    fn span(addr: u32, len: usize) -> Result<std::ops::Range<usize>, Fault> {
-        if !(DRAM_LOW..DRAM_HIGH).contains(&addr) || ((DRAM_HIGH - addr) as usize) < len { return Err(Fault::Unmapped); }
-        let off = (addr - DRAM_LOW) as usize + 0x8000;
-        Ok(off..off + len)
-    }
-}
-impl esp_periph::sdmmc::SdmmcMemory for SdmmcDram<'_> {
-    fn read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), Fault> { let r = Self::span(addr, buf.len())?; buf.copy_from_slice(&self.sram[r]); Ok(()) }
-    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), Fault> {
-        let r = Self::span(addr, data.len())?;
-        self.sram[r.clone()].copy_from_slice(data);
-        self.written.push((r.start, data.len()));
-        Ok(())
-    }
-}
-
 pub struct SocBus {
     pub ble: esp_soc::ble::vhci::Ble,
     pub sram: Vec<u8>,
@@ -88,6 +66,8 @@ pub struct SocBus {
     spi3_pins: Option<esp_soc::board::SpiPins>,
     /// set by any peripheral write: interrupt lines must be re-evaluated before the next instruction
     pub irq_dirty: bool,
+    /// A UART interrupt enable was written: its level is presented after the delivery latency (see `periph_write_inner`).
+    ena_latency: esp_periph::uart::EnaLatency,
     /// GPIO edges for observers, while one wants them: (cycle, pin, level)
     pub gpio_events: Option<Vec<(u64, u8, bool)>>,
     pub debug: esp_soc::DebugFlags,
@@ -124,6 +104,8 @@ pub struct SocBus {
     cache_resource: CacheResource,
     pub(crate) fetch_cache: xtensa_lx7::state::SharedFetchCache,
     board_edges: bool,
+    /// a USB host is on the OTG port (`attach_usb_host`): only then can the core's work fall due
+    pub(crate) usb_host: bool,
 }
 
 /// One shared external resource, occupied only by priced fills/writebacks.
@@ -139,6 +121,36 @@ struct CacheResource {
     flash_timing: Option<(u32, u32)>, // demand readiness and shared-bus occupancy
     writeback_cycles: u32,
     wait_cycles: [u64; 2],
+}
+
+/// What the SDMMC host's IDMAC and the USB-OTG core's DMA reach: internal SRAM through the data
+/// bus (DRAM_LOW..DRAM_HIGH). IDF keeps their buffers there: the S3 has no
+/// SOC_SDMMC_PSRAM_DMA_CAPABLE, so esp_driver_sdmmc bounces PSRAM buffers through internal RAM,
+/// and esp_tinyusb allocates DMA-capable memory. Anything else is a bus error to the DMA.
+struct SramDma<'a> { sram: &'a mut Vec<u8>, page_ver: &'a mut Vec<u32>, vbase: usize }
+impl SramDma<'_> {
+    /// The SRAM offset of `len` bytes at `addr`, if they are all on the data bus.
+    fn offset(addr: u32, len: usize) -> Result<usize, Fault> {
+        if (DRAM_LOW..DRAM_HIGH).contains(&addr) && (DRAM_HIGH - addr) as usize >= len { Ok((addr - DRAM_LOW) as usize + 0x8000) } else { Err(Fault::Unmapped) }
+    }
+}
+impl esp_periph::sdmmc::SdmmcMemory for SramDma<'_> {
+    fn read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), Fault> {
+        let o = Self::offset(addr, buf.len())?;
+        buf.copy_from_slice(&self.sram[o..o + buf.len()]);
+        Ok(())
+    }
+    /// The written pages' versions move, as `note_written` moves them, so no decoded code there
+    /// survives. SRAM is outside `stable_pages`, so the flash epoch stays.
+    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), Fault> {
+        if data.is_empty() { return Ok(()); }
+        let o = Self::offset(addr, data.len())?;
+        self.sram[o..o + data.len()].copy_from_slice(data);
+        let (first, last) = (o >> VPAGE_SHIFT, (o + data.len() - 1) >> VPAGE_SHIFT);
+        let from = if o & VPAGE_MASK < emu_core::bus::PREV_PAGE_BYTES as usize && first > 0 { first - 1 } else { first };
+        for p in from..=last { if let Some(v) = self.page_ver.get_mut(self.vbase + p) { *v = v.wrapping_add(1); } }
+        Ok(())
+    }
 }
 
 /// Preserve the original cadence whenever an active device lacks a deadline.
@@ -164,6 +176,9 @@ fn tlb_idx(addr: u32) -> usize { xtensa_lx7::bus::tlb_index(addr) }
 /// another bus's epoch; 2^32 flash-version changes per bus before bases could meet.
 static BUS_EPOCHS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// UART0/1/2 FIFO registers (IDF v5.5.4 components/soc/esp32s3/register/soc/reg_base.h).
+const UART_FIFOS: [u32; 3] = [0x6000_0000, 0x6001_0000, 0x6002_e000];
+
 impl SocBus {
     pub(crate) fn cancel_spi2_timing(&mut self) { self.spi2_scheduled = None; self.spi2_pins = None; self.spi3_pins = None; }
 
@@ -173,11 +188,11 @@ impl SocBus {
             ble: Default::default(),
             sram: vec![0; SRAM_SIZE], irom: vec![0; (IROM_MASK_HIGH - IROM_MASK_LOW) as usize], drom: vec![0; (DROM_MASK_HIGH - DROM_MASK_LOW) as usize],
             rtc_fast: vec![0; 8192], rtc_slow: vec![0; 8192], flash: vec![0xff; flash_size], psram: vec![0; psram_size],
-            mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, gpio_events: None, debug: Default::default(), board_edges: true,
+            mmu: [MMU_INVALID; MMU_ENTRIES], periph: Peripherals::new(mac), board: Box::new(crate::board::Atech14::new()), uart_pins: false, cycles: 0, last_fault: None, spi2_dma_fault: None, irq_dirty: false, ena_latency: Default::default(), gpio_events: None, debug: Default::default(), board_edges: true,
             spi2_timing: false, spi2_scheduled: None, spi2_pins: None, spi3_dma_fault: None, spi3_pins: None,
             tlb: vec![TlbEntry::EMPTY; TLB_SIZE], page_ver: Vec::new(), ver_base: [0; 7], flash_epoch: BUS_EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32, code_blk: Vec::new(), tick_pending: 0, tick_budget: 0, defer_mmio: false, mmio_deferred: false, vq_violations: 0,
             approximate_cache: None, approximate_cache_pending: 0, approximate_cache_fast_internal: false, approximate_cache_inline: false,
-            approximate_cache_yield_miss: false,
+            approximate_cache_yield_miss: false, usb_host: false,
             cache_resource: CacheResource::default(),
             fetch_cache: xtensa_lx7::state::SharedFetchCache::default(),
         };
@@ -336,7 +351,11 @@ impl SocBus {
 
     /// Time until deferred device work must run. The bounded fallback covers devices without
     /// an explicit timer deadline.
-    pub fn next_deadline(&self) -> u64 { self.tick_budget.saturating_sub(self.tick_pending).max(1) as u64 }
+    /// A pending UART INT_ENA level also bounds it: it is counted in `tick`, not in the deferred work.
+    pub fn next_deadline(&self) -> u64 {
+        let work = self.tick_budget.saturating_sub(self.tick_pending).max(1) as u64;
+        self.ena_latency.deadline().map_or(work, |d| work.min(d))
+    }
 
     /// Size the per-page version table to the buffers. Call after replacing `flash` or `psram`.
     pub fn rebuild_page_table(&mut self) {
@@ -487,26 +506,15 @@ impl SocBus {
             self.irq_dirty |= esp_soc::gpio::deliver_board_inputs(&mut *self.board, &mut self.periph.gpio, &mut self.gpio_events, self.cycles);
             self.refresh_tick_budget();
         }
-        let v = self.periph.read32(addr);
-        if addr >> 12 == 0x60028 { self.sdmmc_read_irq(); }
-        v
-    }
-    /// A STATUS read can raise the SDMMC's busy-clear interrupt.
-    #[cold]
-    #[inline(never)]
-    fn sdmmc_read_irq(&mut self) {
-        if self.periph.sdmmc.take_read_irq() { esp_periph::Dispatch::refresh_optional(&mut self.periph, 0x28); self.irq_dirty = true; }
-    }
-    /// Carry out the SDMMC command or IDMAC resume the last write started, on the slots' current
-    /// pin routing.
-    #[cold]
-    #[inline(never)]
-    fn run_sdmmc(&mut self) {
-        self.periph.sdmmc.route = self.periph.sd_routes();
-        let mut dram = SdmmcDram { sram: &mut self.sram, written: Vec::new() };
-        self.periph.sdmmc.run(&mut dram);
-        for (off, len) in dram.written { self.note_written(SRC_SRAM, off, len); }
-        esp_periph::Dispatch::refresh_optional(&mut self.periph, 0x28);
+        let a = addr & !3;
+        if a >> 12 == 0x60028 { return self.sdmmc_read(addr); }
+        let Some(port) = UART_FIFOS.iter().position(|&f| f == a) else { return self.periph.read32(addr) };
+        // RXFIFO_FULL follows the FIFO level (`Uart::read`): the mask ROM's shared UART handler reads one FIFO and never
+        // clears the interrupt, so a falling level must reach the CPU.
+        let before = self.periph.uart[port].irq();
+        let w = self.periph.read32(addr);
+        self.irq_dirty |= self.periph.uart[port].irq() != before;
+        w
     }
     /// EX133: every device-register access must have been deferred out of a multi-quantum run.
     /// One that was not (a PIE or MAC16 word access; nothing real does this) saw early time.
@@ -528,7 +536,9 @@ impl SocBus {
             if self.mmu[i] != v & 0xffff { self.mmu[i] = v & 0xffff; self.invalidate_tlb(); }
             return;
         }
-        self.flush_ticks();
+        // EX254: `periph_write` re-derives the tick budget after this write, and nothing in
+        // between reads it, so the flush skips its own refresh.
+        self.flush_ticks_unbudgeted();
         let a = addr & !3;
         // mmio-s1: SPI2 and GDMA writes reach only those two devices' sources (and RAM, the board),
         // so they re-derive interrupt lines only when one of those sources moved; SPI3 (0x60025)
@@ -564,6 +574,8 @@ impl SocBus {
         let old_input = self.periph.gpio.input;
         let old_gpio_out = self.periph.gpio.out;
         let old_gpio_enable = self.periph.gpio.enable;
+        let ena_port = UART_FIFOS.iter().position(|&f| f + 0xc == a);
+        let old_ena = ena_port.map_or(0, |i| self.periph.uart[i].int_ena);
         if a == PERIPH_BASE + 0x24_000 && v & (1 << 24) != 0 && !self.periph.spi2.has_pending_transfer() {
             self.spi2_pins = self.board.uses_spi_pins().then(|| self.periph.spi2_pins());
         }
@@ -571,7 +583,8 @@ impl SocBus {
             self.spi3_pins = self.board.uses_spi_pins().then(|| self.periph.spi3_pins());
         }
         self.periph.write32(a, v);
-        if a >> 12 == 0x60028 && self.periph.sdmmc.pending() { self.run_sdmmc(); }
+        // Only an SDMMC register write starts a command, only a USB-OTG one can make the cable's work due.
+        if matches!(a >> 12, 0x60028 | 0x60080) && (self.periph.sdmmc.pending() || self.periph.usb_otg.pending()) { self.run_dma_hosts(); }
         if matches!(a & !0xfff, 0x6000_4000 | 0x6000_9000) && self.board.uses_gpio_waveform() {
             self.board.gpio_waveform_at(self.cycles, esp_soc::pins::ChipPins::S3.routes(&self.periph.gpio, &self.periph.io_mux));
         }
@@ -593,6 +606,11 @@ impl SocBus {
         // Resolved output changes can raise edge or level input interrupts.
         if spi {
             self.irq_dirty |= before != sources(&self.periph);
+        } else if let Some(i) = ena_port {
+            // Interrupt delivery has latency on silicon. The mask ROM's uart_buff_switch enables a UART's interrupt just
+            // before it stores which UART its handler serves; an immediate interrupt runs the handler for the old one.
+            // Only newly enabled sources wait (`EnaLatency::on_write`); a mask takes effect at once.
+            if self.ena_latency.on_write(old_ena, self.periph.uart[i].int_ena) { self.irq_dirty = true; }
         } else if !(0x6000_4004..=0x6000_4018).contains(&a) {
             self.irq_dirty = true;
         } else {
@@ -655,11 +673,7 @@ impl SocBus {
         // the pending base as the new head and try once more. Frames that still find nothing are lost, as
         // they are when a radio's RX FIFO is full.
         let mut armed = self.wifi_rx_armed(self.periph.wifi.rx_next, total);
-        if armed.is_none() && self.periph.wifi.rx_handover {
-            self.periph.wifi.rx_next = self.periph.wifi.rx_base;
-            self.periph.wifi.rx_handover = false;
-            armed = self.wifi_rx_armed(self.periph.wifi.rx_next, total);
-        }
+        if armed.is_none() && self.periph.wifi.rx_restart_at_base() { armed = self.wifi_rx_armed(self.periph.wifi.rx_next, total); }
         // Neither a head nor a pending base: the driver has not handed the radio a receive ring yet, which
         // is not a lost frame. Counted apart, and only after the hand-over above has had its chance (#276).
         if self.periph.wifi.rx_next == 0 { self.periph.wifi.link.drop_rx_unarmed(); return; }
@@ -668,18 +682,12 @@ impl SocBus {
             self.periph.wifi.link.drop_rx(); return;
         };
         // A network around's frames carry its own channel and signal (`VirtualAp::rx_meta`)
-        let (chan, rssi, log) = { let ap = self.periph.wifi.link.ap().unwrap(); let (c, r) = ap.rx_meta(frame); (c as u32, r, ap.log) };
+        let (chan, rssi, log) = { let link = &self.periph.wifi.link; let (c, r) = link.rx_meta(frame); (c as u32, r, link.rx_log()) };
         let mut b = Vec::with_capacity(total);
         // rx_ctrl word 0 (silicon: a real broadcast beacon reads 0x111b20ad — bit 28 set, signed rssi in the low
-        // byte). The MAC has already address-filtered, so every delivered frame is "for us"; use the same flags
-        // for unicast and broadcast (an invented "filter_match" nibble made the blob discard unicast frames).
-        // filter-match nibble (silicon: broadcast beacon reads bit 28). A frame the hardware accepted because
-        // addr1 is our unicast MAC must carry the unicast-match bit (29), not the broadcast bit (28), or
-        // wDev_IndicateFrame drops it as "not for me".
-        let bcast = frame.len() >= 5 && frame[4] & 1 == 1;
-        // filter-match nibble: bit 28 is the "accepted by the address filter" bit the blob's RX path
-        // requires (silicon: a broadcast beacon reads 0x111b20ad); unicast frames add bit 29.
-        let fm = if bcast { 1u32 << 28 } else { (1u32 << 28) | (1u32 << 29) };
+        // byte). The address-match bits say which interface the frame is for (`StationLink::rx_match`): bit 28
+        // alone for the station's, unicast or not, as S3 silicon flags them (docs/evidence/wifi-softap-rx-match).
+        let fm = self.periph.wifi.link.rx_match(frame);
         let w0: u32 = fm | (rssi as u8 as u32);   // rssi as the network reports it (`rx_meta`), 1 Mbps, legacy
         let w2: u32 = (chan << 16) | (chan << 20);                                        // channel, secondary
         let w5: u32 = 0xa6;                                                                // noise floor -90
@@ -691,8 +699,7 @@ impl SocBus {
         while i < b.len() { let _ = self.write8_unpriced(buf + i as u32, b[i]); i += 1; }
         let ndw0 = (dw0 & !(0xfff << 12)) | ((total as u32) << 12) | (1 << 30) | (1 << 31);   // length; owner AND has_data set (verified on silicon 2026-08-25: dw0=0xc0..)
         let _ = self.write32_unpriced(desc, ndw0);
-        let w = &mut self.periph.wifi;
-        w.rx_last = (desc & 0xf_ffff) | (1 << 24); w.rx_next = next & 0xf_ffff; w.rx_handover = false; w.link.rx_delivered(desc); w.events |= (1 << 14) | (1 << 24);   // RX data (wDev_ProcessFiq tests 0x1004000)   // registers hold masked descriptor addrs; rx_last has a 0x01 prefix (silicon)
+        self.periph.wifi.rx_filled(desc, next);
         if log { let d = crate::wifi::describe(frame); if d.contains("auth")||d.contains("assoc") { eprintln!("[wifi] RX AUTH/ASSOC -> desc {:#010x} buf {:#010x} {}", desc, buf, d); } else { eprintln!("[wifi] RX -> desc {:#010x} {}", desc, d); } }
         self.irq_dirty = true;
     }
@@ -895,7 +902,9 @@ impl Bus for SocBus {
     fn tick(&mut self, cycles: u32) -> u32 {
         self.cycles += cycles as u64;
         self.tick_pending += cycles;
-        if self.tick_pending < self.tick_budget { return 0; }
+        let due = self.ena_latency.tick(cycles as u64);
+        if due { self.irq_dirty = true; }
+        if self.tick_pending < self.tick_budget { return u32::from(due); }
         self.flush_ticks();
         u32::from(self.irq_dirty)
     }
@@ -910,7 +919,7 @@ impl SocBus {
             // (capture or VSYNC enabled), AES (dma_pending) and mem-to-mem (needs the OUT side running),
             // all listed here, so an armed-but-idle receive channel does not hold the cadence.
             || p.gdma.out.iter().any(|c| c.running)
-            || p.wifi.link.ap().is_some() || p.wifi.link.net().is_some() || !p.wifi.tx_pending.is_empty()
+            || p.wifi.link.on_air() || p.wifi.link.has_net() || !p.wifi.tx_pending.is_empty()
             || p.aes.dma_pending || p.sha.dma_pending
             || p.spi2.has_pending_transfer() || p.spi2.dma_tx_pending.is_some()
             || p.spi3.has_pending_transfer() || p.spi3.dma_tx_pending.is_some()
@@ -935,7 +944,24 @@ impl SocBus {
                 .clamp(1, u64::from(cap));
             budget = budget.min(until_deadline as u32);
         }
+        // Queued host UART bytes are released at the line rate: flush by the next byte time (counted, like the UART's
+        // credit, from the last flush).
+        if self.periph.uart.iter().any(|u| u.has_queued()) {
+            if let Some(due) = esp_periph::uart::input_deadline(self.periph.uart.iter().zip(self.uart_bauds()), crate::periph::CPU_HZ) {
+                budget = budget.min(due.clamp(1, u64::from(cap)) as u32);
+            }
+        }
         self.tick_budget = budget;
+    }
+
+    /// Each UART's configured baud rate, for pacing queued host input.
+    fn uart_bauds(&self) -> [Option<u32>; 3] { std::array::from_fn(|port| self.periph.uart_route(port).baud) }
+    /// Release host bytes queued by `uart_input` at the configured baud rate.
+    #[cold]
+    #[inline(never)]
+    fn pace_uart_input(&mut self, cycles: u32) {
+        let bauds = self.uart_bauds();
+        self.irq_dirty |= esp_periph::uart::pace_input(self.periph.uart.iter_mut().zip(bauds), cycles as u64, crate::periph::CPU_HZ);
     }
 
     /// Bus cycles at which the current peripheral clock started (deferred ticks excluded).
@@ -951,12 +977,21 @@ impl SocBus {
         self.refresh_tick_budget();
     }
 
+    /// `flush_ticks` for a caller that refreshes the tick budget itself before anything reads
+    /// it (`tick` and `next_deadline` are its only readers).
+    #[inline]
+    fn flush_ticks_unbudgeted(&mut self) {
+        let c = std::mem::take(&mut self.tick_pending);
+        if c != 0 { self.tick_impl(c); }
+    }
+
     fn tick_impl(&mut self, cycles: u32) -> u32 {
         // Board time advances before peripheral callbacks; inputs are delivered after them.
         if self.board_edges { self.board.advance_to(self.cycles); }
         // Reads may flush before the periodic backstop. Refresh for either edge
         // of a clocked source, without breaking every block that polls MMIO.
         self.irq_dirty |= self.periph.tick(cycles as u64);
+        if self.periph.uart.iter().any(|u| u.has_queued()) { self.pace_uart_input(cycles); }
         if self.uart_pins {
             for input in self.board.uart_rx(self.cycles) {
                 self.periph.uart_pin_input(&input);
@@ -975,10 +1010,10 @@ impl SocBus {
         if !self.periph.wifi.tx_pending.is_empty() { self.wifi_tx_step(); }
         if self.periph.aes.dma_pending { self.aes_dma_step(); }
         if self.periph.sha.dma_pending { self.sha_dma_step(); }
-        if self.periph.wifi.link.ap().is_some() { self.wifi_air_step(); }
+        if self.periph.wifi.link.on_air() { self.wifi_air_step(); }
         // the S3 runs its network even without an access point (the C3 and C6 only with one); nothing
-        // reaches it then, but the host sockets are still read
-        if self.periph.wifi.link.net().is_some() { let now_us = self.now_us(); self.periph.wifi.link.net_step(now_us); }
+        // reaches it then, but the host sockets are still read. The virtual station's NAT too
+        if self.periph.wifi.link.has_net() { let now_us = self.now_us(); self.periph.wifi.link.net_step(now_us); }
         if !self.periph.gpio.changes.is_empty() {
             let ch = &self.periph.gpio.changes;
             if let Some(ev) = &mut self.gpio_events { for &(pin, level) in ch { ev.push((self.cycles, pin, level)); } }
@@ -988,8 +1023,39 @@ impl SocBus {
         self.deliver_spi2_transfer();
         self.deliver_spi3_transfer();
         if !self.periph.rmt.done.is_empty() { self.deliver_rmt_frames(); }
+        if self.usb_host && self.periph.usb_otg.pending() { self.run_dma_hosts(); }
         0
     }
+
+    /// A STATUS read can raise the SDMMC host's busy-clear interrupt (`Sdmmc::take_read_irq`).
+    #[cold]
+    #[inline(never)]
+    fn sdmmc_read(&mut self, addr: u32) -> u32 {
+        let w = self.periph.read32(addr);
+        if self.periph.sdmmc.take_read_irq() { esp_periph::Dispatch::refresh_optional(&mut self.periph, crate::periph::SDMMC_BLOCK); self.irq_dirty = true; }
+        w
+    }
+
+    /// Carry out the SDMMC command or IDMAC resume the last write started, and what the USB host
+    /// on the cable has due, both moving data through their DMA in internal SRAM.
+    #[cold]
+    #[inline(never)]
+    fn run_dma_hosts(&mut self) {
+        let mut dma = SramDma { sram: &mut self.sram, page_ver: &mut self.page_ver, vbase: self.ver_base[SRC_SRAM as usize] as usize };
+        if self.periph.sdmmc.pending() {
+            self.periph.sdmmc.route = self.periph.sd_routes();
+            self.periph.sdmmc.run(&mut dma);
+            esp_periph::Dispatch::refresh_optional(&mut self.periph, crate::periph::SDMMC_BLOCK);
+        }
+        if self.periph.usb_otg.pending() {
+            self.periph.usb_otg.run(&mut dma);
+            esp_periph::Dispatch::refresh_optional(&mut self.periph, crate::periph::USB_OTG_BLOCK);
+        }
+        self.irq_dirty = true;
+    }
+
+    /// The host changed the USB cable's schedule: re-derive the tick budget at the next tick.
+    pub(crate) fn expire_tick_budget(&mut self) { self.flush_ticks(); self.tick_budget = 1; }
     /// Every routed pin of a completed transmitter receives its frame (mirrored strips).
     #[cold]
     #[inline(never)]
@@ -1009,13 +1075,13 @@ mod gp_spi_board_tests;
 #[cfg(test)]
 #[path = "bus/dma_tests.rs"]
 mod dma_tests;
-#[cfg(test)]
-#[path = "bus/sdmmc_tests.rs"]
-mod sdmmc_tests;
 
 #[cfg(test)]
 #[path = "bus/memory_origin_tests.rs"]
 mod memory_origin_regressions;
+#[cfg(test)]
+#[path = "bus/usb_sd_tests.rs"]
+mod usb_sd_tests;
 
 #[path = "bus/pins.rs"]
 mod pins;

@@ -48,6 +48,14 @@ impl Soc for S3 {
         c.set_ar(0, 0);
     }
     fn irqs(bus: &SocBus, out: &mut [u32]) { let (l0, l1) = bus.periph.cpu_lines_both(); out[0] = l0; out[1] = l1; }
+    /// In deep sleep (`RtcCntl`, entered at SLEEP_EN) the digital domain is off: both cores stay
+    /// parked, whatever an interrupt line does, until the RTC wake resets them. The machine calls
+    /// this at the end of the round that wrote SLEEP_EN.
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        if bus.periph.rtc.deep_sleep {
+            for core in cores { core.waiting = true; core.intenable = 0; core.interrupt = 0; }
+        }
+    }
     /// Core 0 is always running. SYSTEM_CORE_1_CONTROL_0 controls core 1's clock gate, reset,
     /// and run-stall state.
     fn core_state(bus: &SocBus, core: usize) -> CoreState {
@@ -62,13 +70,34 @@ impl esp_soc::SocBus for SocBus {
     fn ble_enabled(&self) -> bool { !self.ble.hooks.is_empty() }
     fn ble_pending_commands(&self) -> usize { self.ble.session.pending_commands() }
     fn ble_command(&mut self, command: &str) -> Result<(), String> { self.ble.command(command, self.cycles, periph::CPU_HZ) }
+    fn ble_keep_log(&mut self) { self.ble.lines.keep(); }
+    fn ble_log_take(&mut self) -> Option<String> { self.ble.lines.take() }
+    fn ble_att_claim(&mut self) { self.ble.session.claim_att() }
+    fn ble_att_deliver(&mut self, deliver: &mut dyn FnMut(&esp_soc::ble::peer::AttEvent) -> bool) { self.ble.session.deliver_att(deliver) }
     fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> { self.ble.set_nearby(list, self.cycles, periph::CPU_HZ) }
+    fn set_net_tap(&mut self, tap: esp_soc::netcap::NetTap) -> Result<(), String> {
+        self.periph.wifi.link.set_tap(tap);
+        Ok(())
+    }
+    fn add_wifi_ap(&mut self, cfg: esp_soc::wifi::ApConfig) -> Result<(), String> {
+        self.flush_ticks();
+        self.periph.wifi.link.add_ap(cfg, &self.debug)
+    }
     fn attach_wifi(&mut self, cfg: esp_soc::wifi::ApConfig, nat: Option<esp_soc::nat::Nat>) -> Result<(), String> {
         self.flush_ticks();
         self.periph.wifi.link.attach_new(cfg, nat, &self.debug);
         self.refresh_tick_budget();
         Ok(())
     }
+    fn attach_wifi_station(&mut self, cfg: esp_soc::wifi::sta::StaConfig) -> Result<(), String> {
+        self.flush_ticks();
+        let log = self.debug.has("wifi-frames");
+        self.periph.wifi.link.attach_station(esp_soc::wifi::sta::VirtualSta::new(cfg, log))?;
+        self.refresh_tick_budget();
+        Ok(())
+    }
+    fn wifi_nearby(&mut self, list: Vec<esp_soc::wifi::BeaconAp>) -> Result<Vec<(esp_soc::wifi::BeaconAp, &'static str)>, String> { self.periph.wifi.link.set_beacons(list).ok_or_else(|| "no virtual access point".to_string()) }
+    fn attach_nat(&mut self, nat: Option<esp_soc::nat::Nat>, local_ntp: bool) -> Result<(), String> { self.flush_ticks(); self.periph.wifi.link.set_nat(nat, local_ntp) }
     fn set_ethernet_relay(&mut self, enabled: bool) -> Result<(), String> {
         self.flush_ticks();
         self.periph.wifi.link.set_relay(enabled);
@@ -102,6 +131,10 @@ impl esp_soc::SocBus for SocBus {
         self.board.touch_at(self.cycles, x, y, down);
         if self.board.next_deadline().is_some() { self.refresh_tick_budget(); }
     }
+    fn touch_contact_input(&mut self, id: u8, x: u16, y: u16, down: bool) {
+        self.board.touch_contact(self.cycles, id, x, y, down);
+        if self.board.next_deadline().is_some() { self.refresh_tick_budget(); }
+    }
     fn misc(&mut self) -> &mut Misc { &mut self.periph.misc }
     fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> { SocBus::load_bytes(self, addr, data) }
     fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> {
@@ -111,6 +144,11 @@ impl esp_soc::SocBus for SocBus {
         self.note_written(SRC_FLASH, offset, data.len());
         Ok(())
     }
+    fn read_flash(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        self.flash.get(offset..).and_then(|tail| tail.get(..len))
+    }
+    fn flash_len(&self) -> usize { self.flash.len() }
+    fn flash_patch(&self) -> Option<(usize, &[u8])> { self.ble.original_flash.as_ref().map(|(off, bytes)| (*off, bytes.as_slice())) }
     /// Copy IRAM/DRAM segments, map IROM/DROM through the MMU, as the 2nd-stage bootloader would.
     fn boot_app(&mut self, app_off: usize) -> Result<u32, String> {
         let image = self.flash.get(app_off..).ok_or("app offset beyond flash")?;
@@ -147,13 +185,13 @@ impl esp_soc::SocBus for SocBus {
     /// RTC-domain registers survive, as on silicon. Returns the cause the ROM will report.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
         self.ble.restore_flash(&mut self.flash);
-        self.ble.reset();
+        self.ble.reset(self.cycles, periph::CPU_HZ);
         self.flush_ticks();
         self.cancel_spi2_timing();
         let cause = self.periph.rtc.reset_cause;
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac));
+        let sd_base = old.sd_cycle_base + old.clock_cycles();
         let p = &mut self.periph;
-        p.keep_sd_bus(&mut old);                          // the card stays in its socket, its time runs on
         // The host AP and network survive a guest reboot; only the MAC and relay queues reset.
         p.wifi.link = old.wifi.link.surviving_reboot();
         // Host camera cadence and logging survive; guest capture state resets.
@@ -170,13 +208,22 @@ impl esp_soc::SocBus for SocBus {
         // resets it) or the PSRAM (MR2 is read-only and keeps its density).
         p.spi0.octal_flash = old.spi0.octal_flash; p.spi1.octal_flash = old.spi1.octal_flash; p.spi1.flash_cr2 = old.spi1.flash_cr2;
         p.spi0.psram_mr[2] = old.spi0.psram_mr[2]; p.spi1.psram_mr[2] = old.spi1.psram_mr[2];
-        p.rtc.ram = old.rtc.ram; p.rtc.slow_ticks = old.rtc.slow_ticks;
+        p.rtc.ram = old.rtc.ram; p.rtc.slow_ticks = old.rtc.slow_ticks; p.rtc.reset_cause = cause;
+        p.usb.connected = old.usb.connected;            // the host side of the USB cable is not reset
+        p.usb.rx_dropped = old.usb.rx_dropped;          // the end-of-run count is for the whole run
+        // The card keeps its power and its state; IDF's init resets it with CMD0. The USB-OTG
+        // cable stays plugged in; the host sees the reset core's pull-up go.
+        p.sdmmc.devices = std::mem::take(&mut old.sdmmc.devices); p.sdmmc.stats = old.sdmmc.stats; p.sd_cycle_base = sd_base;
+        if let Some(link) = old.usb_otg.link.take() { p.usb_otg.stats = old.usb_otg.stats; p.usb_otg.reattach(old.usb_otg.now, link); }
         p.rtc.ram.write(0x38, cause | (cause << 6));
         p.rtc.ram.write(0x98, 0);                       // watchdog disarmed by the reset; the ROM re-arms it
-        p.i2s0.pcm = old.i2s0.pcm; p.i2s0.frames_out = old.i2s0.frames_out; p.i2s1.pcm = old.i2s1.pcm; p.i2s1.frames_out = old.i2s1.frames_out;   // keep the captured audio continuous
+        if p.usb_phy_to_otg() { p.route_usb_phy(); }    // RTC_CNTL_USB_CONF survives the reset, and with it the PHY's owner
+        esp_periph::Dispatch::refresh_optional(p, periph::USB_OTG_BLOCK);
+        p.i2s0.take_capture(&mut old.i2s0); p.i2s1.take_capture(&mut old.i2s1);   // keep the captured audio continuous
         self.mmu = [MMU_INVALID; MMU_ENTRIES];
         self.invalidate_tlb();
         self.reset_approximate_cache();
+        self.board.guest_reset(self.cycles, cause);
         self.attach_board_devices();
         self.refresh_tick_budget();
         self.irq_dirty = true;
@@ -199,9 +246,11 @@ impl esp_soc::SocBus for SocBus {
     fn uart_input(&mut self, n: usize, data: &[u8]) {
         let Some(u) = self.periph.uart.get_mut(n) else { return };
         let before = u.irq();
-        u.host_input(data);
+        u.host_input_queued(data);   // paced by the bus tick (`pace_uart_input`)
         self.irq_dirty |= before != u.irq();
+        self.refresh_tick_budget();
     }
+    fn uart_input_room(&self, n: usize) -> usize { self.periph.uart.get(n).map_or(0, |u| u.input_room()) }
     fn analog_set(&mut self, pin: u8, src: esp_periph::AnalogSource) {
         let offset = self.peripheral_clock_offset();
         self.periph.rtc.analog.set(pin, src);
@@ -242,26 +291,22 @@ impl esp_soc::SocBus for SocBus {
         let mut s = format!("[emu] i2s frames out: {} (i2s0 @ {} Hz) {} (i2s1 @ {} Hz)\n", p.i2s0.frames_out, p.i2s0.sample_rate, p.i2s1.frames_out, p.i2s1.sample_rate);
         { let r = self.board.report(); if !r.is_empty() { s += &r; s += "\n"; } }
         { let w = p.wifi.link.report(); if !w.is_empty() { s += &w; s += "\n"; } }
+        if let Some(u) = p.usb.report() { s += &u; s += "\n"; }
         { let (a, sh, r) = (&p.aes, &p.sha, &p.rsa);
           if a.blocks + sh.blocks + r.ops > 0 { s += &format!("[emu] crypto: {} AES blocks, {} SHA blocks, {} RSA/MPI operations\n", a.blocks, sh.blocks, r.ops); } }
         if p.lcd_cam.lcd_frames > 0 { s += &format!("[emu] lcd: {} RGB frames\n", p.lcd_cam.lcd_frames); }
         if p.lcd_cam.frames + p.lcd_cam.dropped > 0 { s += &format!("[emu] camera: {} VSYNCs, {} frames with dropped data\n", p.lcd_cam.frames, p.lcd_cam.dropped); }
         if p.rmt.tx_count > 0 { s += &format!("[emu] rmt tx {}\n", p.rmt.tx_count); }
-        { let d = &p.sdmmc.stats;
-          if !p.sdmmc.devices.is_empty() || d.commands > 0 { s += &format!("[sdmmc] {} commands ({} unanswered), {} bytes read, {} written\n", d.commands, d.timeouts, d.bytes_read, d.bytes_written); } }
+        let sd = &p.sdmmc.stats;
+        if !p.sdmmc.devices.is_empty() || sd.commands > 0 {
+            s += &format!("[sdmmc] {} commands ({} unanswered), {} bytes read, {} written\n", sd.commands, sd.timeouts, sd.bytes_read, sd.bytes_written);
+        }
+        if let Some(l) = &p.usb_otg.link {
+            let (d, k) = (&p.usb_otg.stats, &l.stats);
+            s += &format!("[usb] {} SETUPs, {} IN packets ({} bytes), {} OUT packets ({} bytes), {} NAKs, {} STALLs; host: {} transfers, {} bus resets, {} data PID errors; core: {} DMA faults, {} FIFO size errors\n",
+                          d.setups, d.packets_in, d.bytes_in, d.packets_out, d.bytes_out, d.naks, d.stalls, k.transfers, k.resets, k.toggle_errors, d.dma_faults, d.fifo_errors);
+        }
         s.trim_end().to_string()
-    }
-    /// The card goes in the board's socket; firmware reaches it on whichever slot drives the
-    /// socket's CLK pad. The S3's SD bus is untimed: `--sd-timing` is the ESP32-P4's.
-    fn attach_sd_card(&mut self, image: Box<dyn esp_periph::sdmmc::SdStore>, config: esp_periph::sdmmc::SdCardConfig) -> Result<String, String> {
-        let Some(socket) = self.board.sd_socket() else { return Err(format!("board {} has no SD card socket", self.board.name())) };
-        if config.timed_bus { return Err("the ESP32-S3's SD bus is untimed; --sd-timing is modelled on the ESP32-P4 only".into()); }
-        let card = esp_periph::sdmmc::SdCard::with_config(image, config)?;
-        let data: Vec<String> = socket.data.iter().map(|d| d.map_or("-".into(), |p| p.to_string())).collect();
-        let what = format!("{}, {} blocks ({}), serial {:08x}, programming {} us, at CLK {} CMD {} D0-D3 {}", card.describe(), card.blocks(), if card.sdxc() { "SDXC" } else { "SDHC" },
-                           card.serial(), card.config.prg_ns / 1000, socket.clk, socket.cmd, data.join(","));
-        self.periph.attach_sd(socket, Box::new(card));
-        Ok(what)
     }
     fn set_debug(&mut self, f: &esp_soc::DebugFlags) {
         self.debug = f.clone();
@@ -292,8 +337,38 @@ impl esp_soc::SocBus for SocBus {
         Some(esp_soc::soc::attach_pcm_sources(self.periph.i2s0.pcm_bank(), self.cycles, periph::CPU_HZ))
     }
     fn audio(&self) -> (&[i16], u32) { let a = self.periph.audio(); (&a.pcm, a.sample_rate) }
+    fn audio_frames(&self) -> u64 { self.periph.audio().frames_out }
+    fn keep_audio(&mut self) { self.periph.i2s0.keep_pcm = true; self.periph.i2s1.keep_pcm = true; }
     fn camera_frames(&self) -> u64 { self.periph.lcd_cam.frames }
     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { (0..NUM_SOURCES).filter(|&s| self.periph.intmatrix.map[core][s] == line).collect() }
+    /// The card answers on the slot whose clock the firmware routes to a pad (`Peripherals::sd_routes`).
+    /// The SD bus takes no time: the S3's SDMMC clock tree is not decoded, so `--sd-timing` is refused.
+    fn attach_sd_card(&mut self, image: Box<dyn esp_periph::sdmmc::SdStore>, config: esp_periph::sdmmc::SdCardConfig) -> Result<String, String> {
+        if config.timed_bus { return Err("a timed SD bus needs the SDMMC clock tree, which the ESP32-S3 model does not decode".into()); }
+        let mut card = esp_periph::sdmmc::SdCard::with_config(image, config)?;
+        let what = format!("{}, {} blocks ({}), serial {:08x}, programming {} us, on the pins the firmware routes a slot's clock to", card.describe(), card.blocks(),
+                           if card.sdxc() { "SDXC" } else { "SDHC" }, card.serial(), card.config.prg_ns / 1000);
+        esp_periph::sdmmc::SdDevice::set_log(&mut card, self.periph.sdmmc.logging());
+        self.periph.sdmmc.devices.clear();
+        self.periph.sdmmc.attach(Box::new(card));
+        Ok(what)
+    }
+    /// The host on the other end of the full-speed USB-OTG port. It sees the core only while the
+    /// internal PHY is the core's (`Peripherals::route_usb_phy`).
+    fn attach_usb_host(&mut self, timing: esp_periph::usb_otg::UsbTiming) -> Result<(), String> {
+        self.flush_ticks();
+        let now = self.cycles;
+        let mut link = esp_periph::usb_otg::UsbLink::new(timing, periph::CPU_HZ, now);
+        link.log = self.periph.usb_otg.logging();
+        self.periph.route_usb_phy();
+        self.periph.usb_otg.attach(now, link);
+        self.usb_host = true;
+        esp_periph::Dispatch::refresh_optional(&mut self.periph, periph::USB_OTG_BLOCK);
+        self.refresh_tick_budget();
+        self.irq_dirty = true;
+        Ok(())
+    }
+    fn usb_link(&mut self) -> Option<&mut esp_periph::usb_otg::UsbLink> { self.expire_tick_budget(); self.periph.usb_otg.link.as_deref_mut() }
 }
 
 #[cfg(test)]

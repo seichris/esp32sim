@@ -28,7 +28,13 @@ impl Soc for C3 {
         c.pc = entry;
         c.x[2] = 0x3FCD_E000;                 // a stack the bootloader would have left us
     }
-    fn irqs(bus: &SocBus, out: &mut [Option<u32>]) { out[0] = bus.periph.intc.lines.pending(); }
+    /// In deep sleep the digital domain is off: no line reaches the core.
+    fn irqs(bus: &SocBus, out: &mut [Option<u32>]) { out[0] = if bus.periph.rtc.deep_sleep { None } else { bus.periph.intc.lines.pending() }; }
+    /// The core stays parked in deep sleep until the RTC wake resets it. The SLEEP_EN write that enters it
+    /// (`RtcCntl`) sets `irq_dirty`, as every write but an INT_ENA one does, so this runs right after it.
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        if bus.periph.rtc.deep_sleep { for core in cores { core.waiting = true; core.irq = None; } }
+    }
 }
 
 impl esp_soc::SocBus for SocBus {
@@ -46,12 +52,33 @@ impl esp_soc::SocBus for SocBus {
         if self.periph.ble_lc.enabled() { self.periph.ble_lc.command(command) }
         else { self.ble.command(command, self.cycles, periph::CPU_HZ) }
     }
+    fn ble_keep_log(&mut self) { self.ble.lines.keep(); }
+    fn ble_log_take(&mut self) -> Option<String> { self.ble.lines.take() }
+    fn ble_att_claim(&mut self) { if !self.periph.ble_lc.enabled() { self.ble.session.claim_att() } }
+    fn ble_att_deliver(&mut self, deliver: &mut dyn FnMut(&esp_soc::ble::peer::AttEvent) -> bool) { if !self.periph.ble_lc.enabled() { self.ble.session.deliver_att(deliver) } }
     fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> { self.ble.set_nearby(list, self.cycles, periph::CPU_HZ) }
+    fn set_net_tap(&mut self, tap: esp_soc::netcap::NetTap) -> Result<(), String> {
+        self.periph.wifi.link.set_tap(tap);
+        Ok(())
+    }
+    fn add_wifi_ap(&mut self, cfg: esp_soc::wifi::ApConfig) -> Result<(), String> {
+        self.periph.wifi.link.add_ap(cfg, &self.debug)?;
+        self.periph.refresh_work();
+        Ok(())
+    }
     fn attach_wifi(&mut self, cfg: esp_soc::wifi::ApConfig, nat: Option<esp_soc::nat::Nat>) -> Result<(), String> {
         self.periph.wifi.link.attach_new(cfg, nat, &self.debug);
         self.periph.refresh_work();
         Ok(())
     }
+    fn attach_wifi_station(&mut self, cfg: esp_soc::wifi::sta::StaConfig) -> Result<(), String> {
+        let log = self.debug.has("wifi-frames");
+        self.periph.wifi.link.attach_station(esp_soc::wifi::sta::VirtualSta::new(cfg, log))?;
+        self.periph.refresh_work();
+        Ok(())
+    }
+    fn wifi_nearby(&mut self, list: Vec<esp_soc::wifi::BeaconAp>) -> Result<Vec<(esp_soc::wifi::BeaconAp, &'static str)>, String> { self.periph.wifi.link.set_beacons(list).ok_or_else(|| "no virtual access point".to_string()) }
+    fn attach_nat(&mut self, nat: Option<esp_soc::nat::Nat>, local_ntp: bool) -> Result<(), String> { self.periph.wifi.link.set_nat(nat, local_ntp) }
     fn set_ethernet_relay(&mut self, enabled: bool) -> Result<(), String> {
         self.periph.wifi.link.set_relay(enabled);
         self.periph.refresh_work();
@@ -65,12 +92,15 @@ impl esp_soc::SocBus for SocBus {
     }
     fn cycles(&self) -> u64 { self.cycles }
     fn report(&self) -> String {
-        self.periph.wifi.link.report()
+        let wifi = self.periph.wifi.link.report();
+        [(!wifi.is_empty()).then_some(wifi), self.periph.usb.report()].into_iter().flatten().collect::<Vec<_>>().join("\n")
     }
     fn next_deadline(&self) -> Option<u64> {
         let timer = if self.pins_active { self.pin_deadline() } else {
             match self.periph.cycles_until_timer() { u32::MAX => None, cycles => Some(cycles.max(1) as u64) }
         };
+        // Only while UART input is queued or an INT_ENA latency is pending (one flag test otherwise).
+        let timer = if self.uart_busy { timer.into_iter().chain(self.uart_deadline()).min() } else { timer };
         if self.periph.i2s_rx { Some(timer.unwrap_or(u64::MAX).min(256)) } else { timer }
     }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
@@ -78,6 +108,11 @@ impl esp_soc::SocBus for SocBus {
     fn misc(&mut self) -> &mut Misc { &mut self.periph.misc }
     fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> { SocBus::load_bytes(self, addr, data) }
     fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> { SocBus::write_flash(self, offset, data) }
+    fn read_flash(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        self.flash.get(offset..).and_then(|tail| tail.get(..len))
+    }
+    fn flash_len(&self) -> usize { self.flash.len() }
+    fn flash_patch(&self) -> Option<(usize, &[u8])> { self.ble.original_flash.as_ref().map(|(off, bytes)| (*off, bytes.as_slice())) }
     /// Copy the RAM segments, map the flash-resident ones through the MMU, as the 2nd-stage bootloader would.
     fn boot_app(&mut self, app_off: usize) -> Result<u32, String> {
         let image = self.flash.get(app_off..).ok_or("app offset beyond flash")?;
@@ -111,6 +146,7 @@ impl esp_soc::SocBus for SocBus {
                 for i in 0..npages {
                     self.mmu[first_entry + i as usize] = first_page + i;
                 }
+                self.invalidate_code();
             } else {
                 let data = self.flash[start..end].to_vec();
                 SocBus::load_bytes(self, s.load_addr, &data)?;
@@ -121,7 +157,7 @@ impl esp_soc::SocBus for SocBus {
     /// Digital peripherals re-created, SRAM kept.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
         self.ble.restore_flash(&mut self.flash);
-        self.ble.reset();
+        self.ble.reset(self.cycles, periph::CPU_HZ);
         let cause = self.periph.rtc.reset_cause;
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac));
         let p = &mut self.periph;
@@ -137,7 +173,13 @@ impl esp_soc::SocBus for SocBus {
         p.adc.analog.set_stream_clock_offset(self.cycles); // the new peripheral clock starts at zero
         p.misc.log_unknown = old.misc.log_unknown;
         p.usb.connected = old.usb.connected;
+        p.usb.rx_dropped = old.usb.rx_dropped;
+        // RTC_CNTL is in the RTC domain, which a CPU or system reset (and a deep-sleep wake) leaves
+        // alone: the STORE registers, the RTC timer and the wake cause survive, as on the S3.
+        p.rtc.ram = old.rtc.ram; p.rtc.slow_ticks = old.rtc.slow_ticks;
         p.rtc.reset_cause = cause;
+        p.rtc.ram.write(0x90, 0);   // watchdog disarmed by the reset; the ROM re-arms it (as on the S3)
+        p.rtc.ram.write(0xa8, 0);   // and locked: WDTWPROTECT reads as the new model's lock state
         // The flash chip is on the board, not in the chip: its JEDEC capacity survives a reset.
         // (Real silicon reported 4 MB on every boot; without this the emulator re-detected the
         // default 8 MB from the second boot onward.)
@@ -149,6 +191,9 @@ impl esp_soc::SocBus for SocBus {
         // real silicon rather than POWERON.
         p.rtc.ram.write(0x38, cause | (cause << 6));
         self.mmu = [MMU_INVALID; MMU_ENTRIES];
+        // the MMU and the flash bytes the BLE trampoline restored
+        self.invalidate_code();
+        self.board.guest_reset(self.cycles, cause);
         self.attach_board_devices();
         for area in self.debug.iter() { esp_periph::Dispatch::debug(&mut self.periph, area, true); }
         self.periph.misc.log_all = self.debug.has("mmio");
@@ -167,9 +212,11 @@ impl esp_soc::SocBus for SocBus {
     fn uart_input(&mut self, n: usize, data: &[u8]) {
         let Some(u) = self.periph.uart.get_mut(n) else { return };
         let before = u.irq();
-        u.host_input(data);
+        self.uart_busy = true;
+        u.host_input_queued(data);
         self.irq_dirty |= before != u.irq();
     }
+    fn uart_input_room(&self, n: usize) -> usize { self.periph.uart.get(n).map_or(0, |u| u.input_room()) }
     fn analog_set(&mut self, pin: u8, src: esp_periph::AnalogSource) {
         let offset = self.peripheral_clock_offset();
         self.periph.adc.analog.set(pin, src);
@@ -189,6 +236,7 @@ impl esp_soc::SocBus for SocBus {
     }
     fn set_flash_size(&mut self, bytes: usize) {
         self.flash = vec![0xff; bytes];
+        self.invalidate_code();
         let cap = bytes.trailing_zeros() as u8; self.periph.spi1.jedec[2] = cap; self.periph.spi0.jedec[2] = cap;
     }
     fn set_strap(&mut self, v: u32) { self.periph.gpio.strap = v; }
