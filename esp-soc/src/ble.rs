@@ -1,6 +1,9 @@
 //! A packet-level BLE controller and one virtual peer, independent of the guest CPU.
 mod opcodes;
+pub mod log;
 pub mod peer;
+#[cfg(test)]
+pub mod fixture;
 pub mod vhci;
 use opcodes::*;
 use std::collections::VecDeque;
@@ -33,6 +36,14 @@ pub type Link = std::rc::Rc<std::cell::RefCell<LinkQueues>>;
 pub struct LinkQueues {
     pub to_peer: VecDeque<LinkEvent>,
     pub to_controller: VecDeque<LinkAction>,
+    /// The peer cannot take more data: the controller withholds the guest's ACL buffer credits
+    /// (Number Of Completed Packets) until it clears, so the guest's host stack congests as it
+    /// would on a busy link instead of the peer dropping what it sent.
+    pub peer_busy: bool,
+    /// ACL data packets the controller holds for the guest's host that it has not read yet. The
+    /// peer's commands send no PDU past `peer::ACL_TO_GUEST_MAX` of them; a replacement controller
+    /// keeps the count too.
+    pub guest_unread: usize,
 }
 pub enum LinkEvent {
     Advertising(Vec<u8>, Vec<u8>),
@@ -55,7 +66,8 @@ pub enum LinkError {
 }
 pub enum LinkAction {
     Connect,
-    Disconnect,
+    /// The peer ends the link with this HCI reason (0x13, Remote User Terminated Connection).
+    Disconnect(u8),
     Advertisement(Vec<u8>, bool),
     Data(u16, Vec<u8>),
     /// A device around the station (`peer::Nearby`) in the guest's scan: an LE Advertising Report,
@@ -64,8 +76,12 @@ pub enum LinkAction {
 }
 
 const HANDLE: u16 = 1;
+/// The ACL data length and buffer count of LE Read Buffer Size.
+const ACL_DATA_MAX: usize = 0xfb;
 const ADDRESS: [u8; 6] = [1, 0, 0, 0x49, 0x53, 2];
 const PEER: [u8; 6] = [2, 0, 0, 0x49, 0x53, 2];
+/// What an ESP32-S3's controller answers to LE Read Resolving List Size.
+const RESOLVING_LIST_SIZE: usize = 10;
 
 fn word(b: &[u8]) -> u16 { u16::from_le_bytes([b[0], b[1]]) }
 /// No RF, encryption sessions or pairing. One ACL link is enough for the Arduino examples.
@@ -80,9 +96,13 @@ pub struct Controller {
     connected: bool,
     active_scan: bool,
     fragments: Vec<u8>,
+    /// ACL packets the guest sent whose buffer credit waits for the peer (`LinkQueues::peer_busy`).
+    withheld: u16,
     random: u64,
     local_name: [u8; 248],
     default_link_policy: u16,
+    /// LL Privacy's resolving list: the peers' identity addresses (type, address in HCI order).
+    resolving: Vec<(u8, [u8; 6])>,
 }
 
 impl Default for Controller { fn default() -> Self { Self::new(Link::default()) } }
@@ -98,12 +118,21 @@ impl Controller {
             connected: false,
             active_scan: false,
             fragments: Vec::new(),
+            withheld: 0,
             random: 0x3253_5045_424c_4531,
             local_name: [0; 248],
             default_link_policy: 0,
+            resolving: Vec::new(),
         }
     }
-    pub fn pop_packet(&mut self) -> Option<Vec<u8>> { self.packets.pop_front() }
+    pub fn pop_packet(&mut self) -> Option<Vec<u8>> {
+        let packet = self.packets.pop_front()?;
+        if packet[0] == 2 {
+            let mut link = self.link.borrow_mut();
+            link.guest_unread = link.guest_unread.saturating_sub(1);
+        }
+        Some(packet)
+    }
     fn emit(&mut self, event: LinkEvent) { self.link.borrow_mut().to_peer.push_back(event); }
     fn event(&mut self, event: u8, data: &[u8]) {
         let mut p = vec![4, event, data.len() as u8];
@@ -117,25 +146,29 @@ impl Controller {
     }
     fn status(&mut self, op: u16, status: u8) { self.event(0x0f, &[status, 1, op as u8, (op >> 8) as u8]); }
     fn l2cap(&mut self, cid: u16, pdu: &[u8]) {
-        let len = pdu.len() as u16;
-        // Core v5.4 Vol 4 E: HCI ACL fragmentation, first PB=2, continuation PB=1.
-        // Preserve the existing small-packet path; a host ATT proxy can negotiate MTU 517.
-        if pdu.len() + 4 > 251 {
-            let mut data = Vec::from(len.to_le_bytes());
-            data.extend_from_slice(&cid.to_le_bytes()); data.extend_from_slice(pdu);
-            for (i, part) in data.chunks(251).enumerate() {
-                let mut packet = vec![2, HANDLE as u8, if i == 0 { 0x20 } else { 0x10 }];
-                packet.extend_from_slice(&(part.len() as u16).to_le_bytes()); packet.extend_from_slice(part);
-                self.packets.push_back(packet);
-            }
-            return;
+        let mut data = Vec::with_capacity(pdu.len() + 4);
+        data.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
+        data.extend_from_slice(&cid.to_le_bytes());
+        data.extend_from_slice(pdu);
+        // HCI ACL fragmentation (Core 5.4 Vol 4 Part E 5.4.2): the first fragment PB=2, the rest
+        // PB=1, each within the ACL data length LE Read Buffer Size reports.
+        for (i, part) in data.chunks(ACL_DATA_MAX).enumerate() {
+            let mut p = vec![2, HANDLE as u8, if i == 0 { 0x20 } else { 0x10 }];
+            p.extend_from_slice(&(part.len() as u16).to_le_bytes());
+            p.extend_from_slice(part);
+            self.packets.push_back(p);
+            self.link.borrow_mut().guest_unread += 1;
         }
-        let mut p = vec![2, HANDLE as u8, 0x20];
-        p.extend_from_slice(&(len + 4).to_le_bytes());
-        p.extend_from_slice(&len.to_le_bytes());
-        p.extend_from_slice(&cid.to_le_bytes());
-        p.extend_from_slice(pdu);
-        self.packets.push_back(p);
+    }
+    fn completed(&mut self, count: u16) { self.event(0x13, &[1, HANDLE as u8, 0, count as u8, (count >> 8) as u8]); }
+    fn disconnected(&mut self, reason: u8) {
+        self.event(5, &[0, HANDLE as u8, 0, reason]);
+        self.connected = false;
+        self.fragments.clear();
+        // After Disconnection Complete the host counts the link's unacknowledged packets as flushed
+        // (Vol 4 Part E 4.3); a later credit for them would overcount its buffers.
+        self.withheld = 0;
+        self.emit(LinkEvent::Disconnected);
     }
     fn connect(&mut self, guest_central: bool) {
         self.connected = true;
@@ -178,6 +211,8 @@ impl Controller {
             | LE_CLEAR_FILTER_ACCEPT_LIST
             | LE_RAND
             | LE_READ_SUPPORTED_STATES
+            | LE_CLEAR_RESOLVING_LIST
+            | LE_READ_RESOLVING_LIST_SIZE
             | ESP_CLEAR_LEGACY_ADVERTISING => Some(0),
             READ_LOCAL_EXTENDED_FEATURES
             | WRITE_SCAN_ENABLE
@@ -189,6 +224,7 @@ impl Controller {
             | LE_SET_ADVERTISING_ENABLE
             | SET_CONTROLLER_TO_HOST_FLOW_CONTROL
             | ESP_ENABLE_CSA2
+            | LE_SET_ADDRESS_RESOLUTION_ENABLE
             | VENDOR_FD82 => Some(1),
             WRITE_DEFAULT_LINK_POLICY
             | WRITE_CONNECTION_ACCEPT_TIMEOUT
@@ -199,15 +235,18 @@ impl Controller {
             | LE_READ_REMOTE_FEATURES
             | READ_RSSI
             | READ_REMOTE_VERSION
+            | LE_SET_RPA_TIMEOUT
             | ESP_UPDATE_ADV_REPORT_FLOW_CONTROL => Some(2),
             DISCONNECT | WRITE_CLASS_OF_DEVICE | VENDOR_FC82 => Some(3),
             ESP_SET_LE_EVENT_MASK => Some(4),
-            SET_EVENT_MASK | SET_EVENT_MASK_PAGE_2 | LE_SET_EVENT_MASK => Some(8),
+            SET_EVENT_MASK | SET_EVENT_MASK_PAGE_2 | LE_SET_EVENT_MASK | LE_SET_PRIVACY_MODE => Some(8),
             LE_SET_RANDOM_ADDRESS => Some(6),
             LE_SET_ADVERTISING_PARAMETERS => Some(15),
             LE_SET_ADVERTISING_DATA | LE_SET_SCAN_RESPONSE_DATA | LE_ENCRYPT => Some(32),
             LE_SET_SCAN_PARAMETERS | HOST_BUFFER_SIZE | LE_ADD_FILTER_ACCEPT_LIST | LE_REMOVE_FILTER_ACCEPT_LIST => { Some(7) }
+            LE_REMOVE_DEVICE_FROM_RESOLVING_LIST | LE_READ_PEER_RESOLVABLE_ADDRESS | LE_READ_LOCAL_RESOLVABLE_ADDRESS => Some(7),
             LE_CREATE_CONNECTION => Some(25),
+            LE_ADD_DEVICE_TO_RESOLVING_LIST => Some(39),
             LE_CONNECTION_UPDATE => Some(14),
             WRITE_LOCAL_NAME => Some(248),
             ESP_SET_ADV_REPORT_FLOW_CONTROL | LE_SET_HOST_CHANNEL_CLASSIFICATION => Some(5),
@@ -224,10 +263,13 @@ impl Controller {
                 self.connected = false;
                 self.emit(LinkEvent::Reset);
                 self.fragments.clear();
+                self.withheld = 0;
                 self.adv.clear();
                 self.scan_response.clear();
                 self.active_scan = false;
                 self.packets.clear();
+                self.link.borrow_mut().guest_unread = 0;
+                self.resolving.clear();
                 self.complete(op, &[0]);
             }
             WRITE_DEFAULT_LINK_POLICY => {
@@ -261,6 +303,13 @@ impl Controller {
                     (26, 0xff),
                     (27, 0xff),
                     (28, 8),
+                    // LE Add / Remove Device To / From Resolving List, Clear Resolving List, Read
+                    // Resolving List Size, Read Peer Resolvable Address; Read Local Resolvable
+                    // Address, Set Address Resolution Enable, Set Resolvable Private Address
+                    // Timeout; Set Privacy Mode.
+                    (34, 0xf8),
+                    (35, 0x07),
+                    (39, 0x04),
                 ] { commands[octet + 1] = bits; }
                 self.complete(op, &commands);
             }
@@ -284,8 +333,11 @@ impl Controller {
                 v.extend_from_slice(&ADDRESS);
                 self.complete(op, &v);
             }
-            LE_READ_BUFFER_SIZE => self.complete(op, &[0, 0xfb, 0, 8]),
-            LE_READ_LOCAL_FEATURES => self.complete(op, &[0; 9]),
+            LE_READ_BUFFER_SIZE => self.complete(op, &[0, ACL_DATA_MAX as u8, 0, 8]),
+            // LE feature bit 6, LL Privacy (Bluetooth Core 5.4 Vol 6 Part B 4.6): a host stack
+            // sizes its resolving list only when the controller reports it, and IDF's Bluedroid
+            // adds its default entry either way (#296).
+            LE_READ_LOCAL_FEATURES => self.complete(op, &[0, 0x40, 0, 0, 0, 0, 0, 0, 0]),
             LE_READ_ADVERTISING_TX_POWER => self.complete(op, &[0, 0]),
             LE_READ_FILTER_ACCEPT_LIST_SIZE => self.complete(op, &[0, 8]),
             LE_READ_SUPPORTED_STATES => self.complete(op, &[0, 0xff, 0x07, 0, 0, 0, 0, 0, 0]),
@@ -342,10 +394,7 @@ impl Controller {
                     return;
                 }
                 self.status(op, 0);
-                self.event(5, &[0, HANDLE as u8, 0, p[2]]);
-                self.connected = false;
-                self.fragments.clear();
-                self.emit(LinkEvent::Disconnected);
+                self.disconnected(p[2]);
             }
             LE_READ_CHANNEL_MAP => self.complete(op, &[0, p[0], p[1], 0xff, 0xff, 0xff, 0xff, 0x1f]),
             LE_READ_REMOTE_FEATURES => {
@@ -382,6 +431,43 @@ impl Controller {
                 let mut response = vec![0];
                 response.extend_from_slice(&self.random.to_le_bytes());
                 self.complete(op, &response);
+            }
+            // The resolving list (Bluetooth Core 5.4 Vol 4 Part E 7.8.38-7.8.45, 7.8.77), with the
+            // status codes an ESP32-S3's controller answers. It keeps identity addresses only: no
+            // address is resolved against the IRKs and no resolvable private address is made.
+            LE_ADD_DEVICE_TO_RESOLVING_LIST => {
+                let entry = (p[0], p[1..7].try_into().unwrap());
+                let status = if p[0] > 1 || self.resolving.contains(&entry) {
+                    0x12
+                } else if self.resolving.len() == RESOLVING_LIST_SIZE {
+                    0x07
+                } else {
+                    self.resolving.push(entry);
+                    0
+                };
+                self.complete(op, &[status]);
+            }
+            LE_REMOVE_DEVICE_FROM_RESOLVING_LIST => {
+                let entry = (p[0], p[1..7].try_into().unwrap());
+                let found = self.resolving.iter().position(|e| *e == entry);
+                if let Some(i) = found { self.resolving.remove(i); }
+                self.complete(op, &[if found.is_some() { 0 } else { 2 }]);
+            }
+            LE_CLEAR_RESOLVING_LIST => {
+                self.resolving.clear();
+                self.complete(op, &[0]);
+            }
+            LE_READ_RESOLVING_LIST_SIZE => self.complete(op, &[0, RESOLVING_LIST_SIZE as u8]),
+            // No resolvable private address exists, so Unknown Connection Identifier, as the S3
+            // answers for an entry it has made none for.
+            LE_READ_PEER_RESOLVABLE_ADDRESS | LE_READ_LOCAL_RESOLVABLE_ADDRESS => self.complete(op, &[2, 0, 0, 0, 0, 0, 0]),
+            LE_SET_ADDRESS_RESOLUTION_ENABLE => self.complete(op, &[if p[0] > 1 { 0x12 } else { 0 }]),
+            // The S3 refuses 0 s only, 3601 s too is accepted.
+            LE_SET_RPA_TIMEOUT => self.complete(op, &[if word(p) == 0 { 0x12 } else { 0 }]),
+            LE_SET_PRIVACY_MODE => {
+                let entry = (p[0], p[1..7].try_into().unwrap());
+                let status = if p[7] > 1 { 0x12 } else if self.resolving.contains(&entry) { 0 } else { 2 };
+                self.complete(op, &[status]);
             }
             READ_RSSI => self.complete(op, &[0, p[0], p[1], (-35i8) as u8]),
             HOST_COMPLETED_PACKETS => {} // Host Number Of Completed Packets has no completion event.
@@ -434,7 +520,7 @@ impl Controller {
             return;
         }
         self.fragments.extend_from_slice(&packet[5..]);
-        self.event(0x13, &[1, HANDLE as u8, 0, 1, 0]);
+        if self.link.borrow().peer_busy { self.withheld = self.withheld.saturating_add(1); } else { self.completed(1); }
         if self.fragments.len() < 4 { return; }
         let len = word(&self.fragments) as usize;
         if len > 517 || self.fragments.len() > len + 4 {
@@ -461,10 +547,7 @@ impl HciController for Controller {
             let Some(action) = action else { break };
             match action {
                 LinkAction::Connect if self.advertising && !self.connected => self.connect(false),
-                LinkAction::Disconnect if self.connected => {
-                    self.event(5, &[0, HANDLE as u8, 0, 0x13]);
-                    self.connected = false; self.fragments.clear(); self.emit(LinkEvent::Disconnected);
-                }
+                LinkAction::Disconnect(reason) if self.connected => self.disconnected(reason),
                 LinkAction::Advertisement(data, active) => {
                     let mut e = vec![2, 1, 0, 0];
                     e.extend_from_slice(&PEER);
@@ -496,6 +579,13 @@ impl HciController for Controller {
                 _ => {}
             }
         }
+        if self.withheld > 0 && !self.link.borrow().peer_busy {
+            let count = std::mem::take(&mut self.withheld);
+            self.completed(count);
+        }
     }
-    fn next_deadline(&self) -> Option<u64> { (!self.link.borrow().to_controller.is_empty()).then_some(self.cycles) }
+    fn next_deadline(&self) -> Option<u64> {
+        let link = self.link.borrow();
+        (!link.to_controller.is_empty() || (self.withheld > 0 && !link.peer_busy)).then_some(self.cycles)
+    }
 }

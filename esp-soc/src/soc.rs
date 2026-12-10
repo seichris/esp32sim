@@ -120,6 +120,17 @@ pub trait SocBus: Bus {
     fn ble_enabled(&self) -> bool { false }
     fn ble_pending_commands(&self) -> usize { 0 }
     fn ble_command(&mut self, _command: &str) -> Result<(), String> { Err("BLE is not enabled".into()) }
+    /// Keep the virtual controller's `[ble]` lines for `ble_log_take` instead of printing them (a
+    /// host without stderr, the browser). A chip without the virtual controller has none.
+    fn ble_keep_log(&mut self) {}
+    /// The oldest kept `[ble]` line, without the prefix.
+    fn ble_log_take(&mut self) -> Option<String> { None }
+    /// Make the caller the host of the virtual peer's raw ATT events (`ble::peer::Session::claim_att`),
+    /// before its first `att`: they wait for it instead of appearing as `[ble] att-rx` lines.
+    fn ble_att_claim(&mut self) {}
+    /// Hand the raw ATT events to their host in order while `deliver` accepts them
+    /// (`ble::peer::Session::deliver_att`); one it refuses waits, and the guest's credits with it.
+    fn ble_att_deliver(&mut self, _deliver: &mut dyn FnMut(&crate::ble::peer::AttEvent) -> bool) {}
     /// The Bluetooth devices around the station (`--ble-nearby`) the virtual controller's scans report.
     fn ble_nearby(&mut self, _list: Vec<crate::ble::peer::Nearby>) -> Result<(), String> { Err("BLE is not enabled".into()) }
     /// Put a virtual access point (`--wifi`) and the network behind it, with `nat` to the host if
@@ -127,9 +138,28 @@ pub trait SocBus: Bus {
     /// survive a guest reboot. A second call replaces them and restarts the link's queues, pacing
     /// and counts; the relay mode stays.
     fn attach_wifi(&mut self, _cfg: crate::wifi::ApConfig, _nat: Option<crate::nat::Nat>) -> Result<(), String> { Err("this chip has no WiFi".into()) }
+    /// The networks around the access point `attach_wifi` put up (the CLI's `--wifi-nearby`),
+    /// replacing the ones there were (`StationLink::set_beacons`); the ones left out come back with
+    /// the reason. An error without the access point.
+    fn wifi_nearby(&mut self, _list: Vec<crate::wifi::BeaconAp>) -> Result<Vec<(crate::wifi::BeaconAp, &'static str)>, String> { Err("this chip has no WiFi".into()) }
+    /// One more joinable access point (a further `--wifi`) beside the one `attach_wifi` put on the
+    /// air, behind the same network (`StationLink::add_ap`).
+    fn add_wifi_ap(&mut self, _cfg: crate::wifi::ApConfig) -> Result<(), String> { Err("this chip has no WiFi".into()) }
+    /// Put a virtual station (`--wifi-sta`) on the air the chip's WiFi MAC hears, to join the
+    /// guest's own access point (`StationLink::attach_station`), logging as the bus's debug flags
+    /// say. It survives a guest reboot, which sends it back to listening for the access point.
+    fn attach_wifi_station(&mut self, _cfg: crate::wifi::sta::StaConfig) -> Result<(), String> { Err("this chip has no virtual station for a SoftAP yet".into()) }
+    /// Record every Ethernet frame the WiFi station sends and receives into `tap` (`--pcap`, the
+    /// board page's Network panel). It survives `attach_wifi` and a guest reboot.
+    fn set_net_tap(&mut self, _tap: crate::netcap::NetTap) -> Result<(), String> { Err("this chip has no WiFi".into()) }
     /// Select host Ethernet transport instead of the built-in virtual network. Off by default.
     /// Changing modes clears queued Ethernet frames; the selection survives chip reset.
     fn set_ethernet_relay(&mut self, _enabled: bool) -> Result<(), String> { Err("this chip has no Ethernet transport".into()) }
+    /// Replace the NAT of the network `attach_wifi` put up (`StationLink::set_nat`), keeping the
+    /// access point and the lease: the browser build hands it a `QueueTransport`. With the virtual
+    /// station of `attach_wifi_station` attached, the NAT goes behind it instead and carries the
+    /// `--hostfwd` forwards to the guest's own access point.
+    fn attach_nat(&mut self, _nat: Option<crate::nat::Nat>, _local_ntp: bool) -> Result<(), String> { Err("this chip has no WiFi".into()) }
     /// Drain complete Ethernet frames without FCS, in transmit order. Empty outside relay mode.
     fn take_ethernet_frames(&mut self) -> Vec<Vec<u8>> { Vec::new() }
     /// Queue a 14..=1518-byte Ethernet frame without FCS. Requires relay mode and an AP.
@@ -160,6 +190,15 @@ pub trait SocBus: Bus {
     fn misc(&mut self) -> &mut Misc;
     fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String>;
     fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String>;
+    /// `len` bytes of flash from `offset`, or `None` when that range is not inside the array.
+    /// Reads what the guest's erases and programs left there, not the image the run started with.
+    fn read_flash(&self, offset: usize, len: usize) -> Option<&[u8]>;
+    /// The flash array's size in bytes (the `--flash-mb` capacity).
+    fn flash_len(&self) -> usize;
+    /// Bytes the emulator itself wrote over the guest's flash, as the guest had them: (offset,
+    /// original). `--ble` puts its VHCI trampoline over the controller init in a flash-mapped app;
+    /// a saved image ([`crate::flash::guest_image`]) puts the guest's bytes back.
+    fn flash_patch(&self) -> Option<(usize, &[u8])> { None }
     /// Map and copy the app image at flash `app_off` as the bootloader would; returns the entry point.
     fn boot_app(&mut self, app_off: usize) -> Result<u32, String>;
     /// Where each core was when a chip reset took effect, just before `reboot` (a chip that records
@@ -179,6 +218,9 @@ pub trait SocBus: Bus {
     fn serial_input(&mut self, data: &[u8]);
     /// Bytes from the host into UART `n`'s receive FIFO (a terminal on the chip's UART0 pins).
     fn uart_input(&mut self, n: usize, data: &[u8]);
+    /// How many bytes `uart_input` takes for UART `n` now without dropping any (`Uart::input_room`). A host that can
+    /// wait, such as `--uart-tcp`'s socket, sends no more and keeps the rest. Unbounded where the chip doesn't queue.
+    fn uart_input_room(&self, _n: usize) -> usize { usize::MAX }
     /// Release a host drive so the chip can resolve its pad pulls again.
     fn gpio_release_input(&mut self, _pin: u8) {}
     fn gpio_set_input(&mut self, pin: u8, level: bool);
@@ -194,6 +236,8 @@ pub trait SocBus: Bus {
     fn has_touch_pad(&self, _pin: u8) -> bool { false }
     /// Deliver host touch at the bus's current time horizon.
     fn touch_input(&mut self, x: u16, y: u16, down: bool) { self.board().touch(x, y, down); }
+    /// Deliver one of several host contacts (`BoardModel::touch_contact`); contact 0 is `touch_input`.
+    fn touch_contact_input(&mut self, id: u8, x: u16, y: u16, down: bool) { if id == 0 { self.touch_input(x, y, down); } }
     fn gpio_input(&self) -> u64;
     /// GPIO latch, enable and IO_MUX pulls. None for an unavailable pin or unsupported chip.
     /// Pulls describe the programmed bits; they do not change the input level.
@@ -216,8 +260,15 @@ pub trait SocBus: Bus {
     /// Attach the pin-routed source bank on first use and synchronize its clock to the bus.
     /// Call before each push or slot edit. None when the chip has no I2S receiver.
     fn attach_pcm_sources(&mut self) -> Option<&mut esp_periph::i2s::PcmSources> { None }
-    /// Captured audio so far (left channel) and its sample rate.
+    /// Captured audio (left channel) and its sample rate: all of it after `keep_audio`, otherwise
+    /// the most recent samples (`esp_periph::i2s::PCM_TAIL` or more).
     fn audio(&self) -> (&[i16], u32);
+    /// Samples the stream `audio` shows has produced in all, the dropped ones included.
+    /// The default is what `audio` holds, right for a chip that keeps all of it; a chip whose
+    /// capture drops its oldest samples counts the dropped ones too.
+    fn audio_frames(&self) -> u64 { self.audio().0.len() as u64 }
+    /// Keep every captured sample from now on (`--wav`).
+    fn keep_audio(&mut self) {}
     fn camera_frames(&self) -> u64 { 0 }
     /// Peripheral source numbers routed to CPU interrupt `line` of `core` (for the end-of-run report).
     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize>;

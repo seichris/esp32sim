@@ -31,7 +31,12 @@ impl Soc for C6 {
         c.pc = entry;
         c.x[2] = 0x4087_E000;                 // a stack the bootloader would have left us
     }
-    fn irqs(bus: &SocBus, out: &mut [Option<u32>]) { out[0] = bus.periph.intc.lines.pending(); }
+    /// In deep sleep the HP domain is off: no line reaches the core.
+    fn irqs(bus: &SocBus, out: &mut [Option<u32>]) { out[0] = if bus.periph.lpsys.deep_sleep { None } else { bus.periph.intc.lines.pending() }; }
+    /// The core stays parked in deep sleep until the LP timer's wake resets it.
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        if bus.periph.lpsys.deep_sleep { for core in cores { core.waiting = true; core.irq = None; } }
+    }
 }
 
 impl esp_soc::SocBus for SocBus {
@@ -39,11 +44,28 @@ impl esp_soc::SocBus for SocBus {
     fn ble_enabled(&self) -> bool { !self.ble.hooks.is_empty() }
     fn ble_pending_commands(&self) -> usize { self.ble.session.pending_commands() }
     fn ble_command(&mut self, command: &str) -> Result<(), String> { self.ble.command(command, self.cycles) }
+    fn ble_keep_log(&mut self) { self.ble.lines.keep(); }
+    fn ble_log_take(&mut self) -> Option<String> { self.ble.lines.take() }
+    fn ble_att_claim(&mut self) { self.ble.session.claim_att() }
+    fn ble_att_deliver(&mut self, deliver: &mut dyn FnMut(&esp_soc::ble::peer::AttEvent) -> bool) { self.ble.session.deliver_att(deliver) }
     fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> { self.ble.set_nearby(list, self.cycles) }
+    fn set_net_tap(&mut self, tap: esp_soc::netcap::NetTap) -> Result<(), String> {
+        self.periph.wifi_mac.link.set_tap(tap);
+        Ok(())
+    }
+    fn add_wifi_ap(&mut self, cfg: esp_soc::wifi::ApConfig) -> Result<(), String> {
+        self.periph.wifi_mac.link.add_ap(cfg, &self.debug)
+    }
     fn attach_wifi(&mut self, cfg: esp_soc::wifi::ApConfig, nat: Option<esp_soc::nat::Nat>) -> Result<(), String> {
         self.periph.wifi_mac.link.attach_new(cfg, nat, &self.debug);
         Ok(())
     }
+    fn attach_wifi_station(&mut self, cfg: esp_soc::wifi::sta::StaConfig) -> Result<(), String> {
+        let log = self.debug.has("wifi-frames");
+        self.periph.wifi_mac.link.attach_station(esp_soc::wifi::sta::VirtualSta::new(cfg, log))
+    }
+    fn wifi_nearby(&mut self, list: Vec<esp_soc::wifi::BeaconAp>) -> Result<Vec<(esp_soc::wifi::BeaconAp, &'static str)>, String> { self.periph.wifi_mac.link.set_beacons(list).ok_or_else(|| "no virtual access point".to_string()) }
+    fn attach_nat(&mut self, nat: Option<esp_soc::nat::Nat>, local_ntp: bool) -> Result<(), String> { self.periph.wifi_mac.link.set_nat(nat, local_ntp) }
     fn set_ethernet_relay(&mut self, enabled: bool) -> Result<(), String> {
         self.periph.wifi_mac.link.set_relay(enabled);
         Ok(())
@@ -59,6 +81,8 @@ impl esp_soc::SocBus for SocBus {
         let timer = match self.periph.cycles_until_timer() { u32::MAX => None, cycles => Some(cycles.max(1) as u64) };
         let board = self.board.next_deadline().map(|at| at.saturating_sub(self.cycles).max(1));
         let deadline = timer.into_iter().chain(board).min();
+        // Only while UART input is queued or an INT_ENA latency is pending (one flag test otherwise).
+        let deadline = if self.uart_busy { deadline.into_iter().chain(self.uart_deadline()).min() } else { deadline };
         // work_pending is false on idle rounds; it covers both SPI and RX.
         if self.periph.work_pending && self.periph.optional.i2s0.rx_running() { Some(deadline.unwrap_or(u64::MAX).min(256)) } else { deadline }
     }
@@ -68,6 +92,11 @@ impl esp_soc::SocBus for SocBus {
     fn misc(&mut self) -> &mut Misc { &mut self.periph.misc }
     fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> { SocBus::load_bytes(self, addr, data) }
     fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> { SocBus::write_flash(self, offset, data) }
+    fn read_flash(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        self.flash.get(offset..).and_then(|tail| tail.get(..len))
+    }
+    fn flash_len(&self) -> usize { self.flash.len() }
+    fn flash_patch(&self) -> Option<(usize, &[u8])> { self.ble.original_flash.as_ref().map(|(off, bytes)| (*off, bytes.as_slice())) }
     /// Copy the RAM segments and map the flash-resident ones through the MMU, as the 2nd-stage
     /// bootloader would. One flat window for code and data makes this straightforward here;
     /// the system registers the bootloader would have set up are not preset, so this is a
@@ -95,6 +124,7 @@ impl esp_soc::SocBus for SocBus {
                     let idx = (((s.load_addr - FLASH_LOW) >> shift) + i) as usize;
                     self.mmu[idx] = MMU_VALID | ((first_page + i) & 0x1ff);
                 }
+                self.invalidate_flash_code();
             } else {
                 let data = self.flash[start..end].to_vec();
                 SocBus::load_bytes(self, s.load_addr, &data)?;
@@ -105,7 +135,7 @@ impl esp_soc::SocBus for SocBus {
     /// Digital peripherals re-created; SRAM, the LP domain and the efuses kept.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
         esp_soc::ble::restore_patched_flash(&mut self.ble.original_flash, &mut self.flash);
-        self.ble.reset();
+        self.ble.reset(self.cycles);
         let cause = self.periph.lpsys.reset_cause;
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac));
         let p = &mut self.periph;
@@ -116,11 +146,16 @@ impl esp_soc::SocBus for SocBus {
         p.adc.analog.set_stream_clock_offset(self.cycles); // the new peripheral clock starts at zero
         p.misc.log_unknown = old.misc.log_unknown;
         p.usb.connected = old.usb.connected;
+        p.usb.rx_dropped = old.usb.rx_dropped;
         // The LP domain is not reset by a CPU or system reset: the STORE registers, the RTC
         // timer and the watchdog keep running, and the ROM reads the cause from LP_CLKRST.
         p.lpsys = old.lpsys;
         p.lpsys.sw_reset = false;
         p.lpsys.reset_cause = cause;
+        p.lpsys.deep_sleep = false;
+        // The PMU is in the LP domain too, but modelled as plain registers that a reset re-creates:
+        // only the wake cause, which `esp_sleep_get_wakeup_cause` reads from STATUS0 (0x140), is carried.
+        if cause == esp_periph::RST_DEEPSLEEP { let wake = std::mem::take(&mut p.lpsys.wake_cause); p.write32(0x600b_0140, wake); }
         p.assist_debug.saved_pc = old.misc.cur_pc;   // where the core was when the reset took effect
         // The flash chip is on the board, not in the chip: its JEDEC capacity survives a reset.
         p.spi0.0.jedec = old.spi0.0.jedec;
@@ -132,6 +167,8 @@ impl esp_soc::SocBus for SocBus {
         self.mmu = [0; MMU_ENTRIES];
         self.mmu_index = 0;
         self.mmu_power_ctrl = 0;
+        self.invalidate_flash_code();   // the MMU, and flash the BLE hooks had patched
+        self.board.guest_reset(self.cycles, cause);
         self.attach_board_devices();
         for area in self.debug.iter() { esp_periph::Dispatch::debug(&mut self.periph, area, true); }
         self.periph.misc.log_all = self.debug.has("mmio");
@@ -150,9 +187,11 @@ impl esp_soc::SocBus for SocBus {
     fn uart_input(&mut self, n: usize, data: &[u8]) {
         let Some(u) = self.periph.uart.get_mut(n) else { return };
         let before = u.irq();
-        u.host_input(data);
+        self.uart_busy = true;
+        u.host_input_queued(data);   // paced by the bus tick (`pace_uart_input`)
         self.irq_dirty |= before != u.irq();
     }
+    fn uart_input_room(&self, n: usize) -> usize { self.periph.uart.get(n).map_or(0, |u| u.input_room()) }
     fn analog_set(&mut self, pin: u8, src: esp_periph::AnalogSource) {
         let offset = self.peripheral_clock_offset();
         self.periph.adc.analog.set(pin, src);
@@ -171,6 +210,7 @@ impl esp_soc::SocBus for SocBus {
     }
     fn set_flash_size(&mut self, bytes: usize) {
         self.flash = vec![0xff; bytes];
+        self.invalidate_flash_code();
         let cap = bytes.trailing_zeros() as u8; self.periph.spi1.0.jedec[2] = cap; self.periph.spi0.0.jedec[2] = cap;
     }
     fn set_strap(&mut self, v: u32) { self.periph.gpio.strap = v; }
@@ -213,6 +253,7 @@ impl esp_soc::SocBus for SocBus {
         let b = self.board.report(); if !b.is_empty() { r.push(b); }
         let wifi = self.periph.wifi_mac.link.report();
         if !wifi.is_empty() { r.push(wifi); }
+        r.extend(self.periph.usb.report());
         r.join("\n")
     }
 }

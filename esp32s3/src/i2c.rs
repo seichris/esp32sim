@@ -53,22 +53,9 @@ impl I2cDevice for Tca9554 {
     fn read(&mut self) -> u8 { if self.ptr == 0 { self.input_port() } else { self.regs[self.ptr as usize] } }
 }
 
-/// Touch state shared between a board (UI) and its touch controller.
-#[derive(Default, Debug, Clone, Copy)]
-pub struct TouchState { pub down: bool, pub x: u16, pub y: u16, pub seen: bool, pub release_pending: bool }
-impl TouchState {
-    pub fn update(&mut self, x: u16, y: u16, down: bool) {
-        self.x = x; self.y = y;
-        if down { self.down = true; self.seen = false; self.release_pending = false; }
-        else if self.seen { self.down = false; }
-        else { self.release_pending = true; }
-    }
-    /// Keep even a short tap readable until the guest has observed the press once.
-    fn observe(&mut self) {
-        if self.release_pending && self.seen { self.down = false; self.release_pending = false; }
-        if self.down { self.seen = true; }
-    }
-}
+/// Touch state shared between a board (UI) and its touch controller (now in esp-soc,
+/// shared with `Cst92xx`).
+pub use esp_soc::devices::TouchState;
 
 /// Goodix GT911 capacitive touch controller: 16-bit register addresses; product ID at 0x8140,
 /// config at 0x8047.., status + up to 5 points at 0x814E...
@@ -185,9 +172,9 @@ mod tests {
     }
 }
 
-/// Board clock and motion selection shared between a board and its QMI8658.
-#[derive(Default, Debug)]
-pub struct ImuMotion { pub cycle: std::sync::atomic::AtomicU64, pub mode: std::sync::atomic::AtomicU32 }
+/// Board clock and motion selection shared between a board and its QMI8658 (now in esp-soc,
+/// shared with the BMI270).
+pub use esp_soc::devices::imu_motion::ImuMotion;
 
 /// QMI8658 IMU. Mode 0 is the register stub every existing workload was pinned against
 /// (WHO_AM_I only, data never ready). Mode 1 plays a fixed 30 s handling script as a
@@ -195,12 +182,41 @@ pub struct ImuMotion { pub cycle: std::sync::atomic::AtomicU64, pub mode: std::s
 /// The script produces one sample every 4 ms (250 Hz, the rate fluidbox configures; other ODR
 /// settings are not modeled): timestamp and data come from the same sample, and STATUS0 reports
 /// new data until a read of the sensor outputs consumes that sample.
-pub struct Qmi8658 { regs: [u8; 256], ptr: u8, first: bool, consumed: Option<u32>, motion: std::sync::Arc<ImuMotion> }
+pub struct Qmi8658 { regs: [u8; 256], ptr: u8, first: bool, consumed: Option<u32>, motion: std::sync::Arc<ImuMotion>, reset_and_ctrl9: bool }
 impl Qmi8658 {
     pub fn new(motion: std::sync::Arc<ImuMotion>) -> Self {
         let mut regs = [0; 256];
         regs[0x00] = 0x05;
-        Qmi8658 { regs, ptr: 0, first: true, consumed: None, motion }
+        Qmi8658 { regs, ptr: 0, first: true, consumed: None, motion, reset_and_ctrl9: false }
+    }
+    /// Model the soft reset and the CTRL9 command handshake as well. RESET (0x60) = 0xB0 restores
+    /// the registers and RST_RESULT (0x4D) reads 0x80 at once. With CTRL8 (0x09) bit 7 set, which
+    /// selects STATUSINT for the handshake, every CTRL9 (0x0A) command sets STATUSINT (0x2D) bit 7
+    /// (command done) at once, and the acknowledgement 0x00 clears it. No command does anything
+    /// else: the FIFO, tap, pedometer, wake on motion and calibration are not modelled.
+    ///
+    /// The AMOLED 1.75 turns this on: SensorLib's `begin` waits for the reset result and for
+    /// `COPY_USID`, and its `writeCommand` waits a second for the bit after any command. The
+    /// AMOLED 1.8 V2 leaves it off, so that the firmware run on it against the plain register
+    /// stub (fluidbox, pocket-tank) sees the registers it saw before.
+    pub fn with_reset_and_ctrl9(mut self) -> Self { self.reset_and_ctrl9 = true; self }
+
+    fn write_register(&mut self, value: u8) {
+        self.regs[self.ptr as usize] = value;
+        if !self.reset_and_ctrl9 { return; }
+        // Waveshare's bundled SensorLib 0.3.1 (54816190): QMI8658Constants.h and
+        // SensorQMI8658.hpp, reset(), initImpl() (CTRL8 = 0x80) and writeCommand().
+        match (self.ptr, value) {
+            (0x60, 0xb0) => {
+                self.regs = [0; 256];
+                self.regs[0x00] = 0x05;
+                self.regs[0x4d] = 0x80; // Reset completes immediately in this model.
+                self.consumed = None;
+            }
+            (0x0a, 0x00) => self.regs[0x2d] &= !0x80,
+            (0x0a, _) if self.regs[0x09] & 0x80 != 0 => self.regs[0x2d] |= 0x80,
+            _ => {}
+        }
     }
     /// Latch one sample into STATUS0 and the timestamp/temperature/accel/gyro registers.
     fn latch(&mut self, cycle: u64) {
@@ -230,47 +246,14 @@ impl I2cDevice for Qmi8658 {
         if !read { self.first = true; } else if self.motion.mode.load(Relaxed) != 0 { self.latch(self.motion.cycle.load(Relaxed)); }
         true
     }
-    fn write(&mut self, b: u8) -> bool { if self.first { self.ptr = b; self.first = false; } else { self.regs[self.ptr as usize] = b; self.ptr = self.ptr.wrapping_add(1); } true }
+    fn write(&mut self, b: u8) -> bool { if self.first { self.ptr = b; self.first = false; } else { self.write_register(b); self.ptr = self.ptr.wrapping_add(1); } true }
     fn read(&mut self) -> u8 { let v = self.regs[self.ptr as usize]; self.ptr = self.ptr.wrapping_add(1); v }
 }
 
-/// Sine from + - * / and floor only, so every platform and build produces the same bits.
-fn sin(x: f64) -> f64 {
-    const TAU: f64 = std::f64::consts::TAU;
-    let mut x = x - TAU * (x / TAU + 0.5).floor();
-    if x > std::f64::consts::FRAC_PI_2 { x = std::f64::consts::PI - x; }
-    if x < -std::f64::consts::FRAC_PI_2 { x = -std::f64::consts::PI - x; }
-    let x2 = x * x;
-    x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0 * (1.0 - x2 / 110.0)))))
-}
-fn smoothstep(a: f64, b: f64, t: f64) -> f64 { let x = ((t - a) / (b - a)).clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) }
-
-/// The handling script in the board's screen frame (x right, y down the screen, z into the
-/// case): settle upright, then swing and lean, turn upside down and back, with three shakes.
-/// Returns (accelerometer g, gyro dps) in QMI8658 axes, as the AMOLED 1.8 mounts it.
+/// The shared handling script (esp_soc::devices::imu_motion) in QMI8658 axes, as the AMOLED 1.8
+/// mounts it. Returns (accelerometer g, gyro dps).
 fn motion_script(t: f64) -> ([f64; 3], [f64; 3]) {
-    use std::f64::consts::{PI, TAU};
-    let angles = |t: f64| {
-        let on = smoothstep(3.0, 5.0, t);
-        let flip = PI * (smoothstep(13.0, 15.0, t) - smoothstep(20.0, 22.0, t));
-        let roll = on * (1.1 * sin(TAU * (t - 3.0) / 8.0) + 0.35 * sin(TAU * (t - 3.0) / 2.9)) + flip;
-        let lean = on * 0.45 * sin(TAU * (t - 3.0) / 11.0);
-        (roll, lean)
-    };
-    let (roll, lean) = angles(t);
-    let cos = |x: f64| sin(x + PI / 2.0);
-    // The accelerometer reports the reaction to gravity: minus the unit "down" vector.
-    let mut a = [-sin(roll) * cos(lean), -cos(roll) * cos(lean), -sin(lean)];
-    for (start, axis) in [(10.0, 0), (18.0, 1), (25.0, 2)] {
-        if (start..start + 0.8).contains(&t) {
-            let window = sin(PI * (t - start) / 0.8);
-            a[axis] += 2.0 * window * window * sin(TAU * 7.0 * (t - start));
-        }
-    }
-    let h = 0.001;
-    let ((r0, l0), (r1, l1)) = (angles(t - h), angles(t + h));
-    let deg = 180.0 / PI / (2.0 * h);
-    let w = [(l1 - l0) * deg, 0.0, (r1 - r0) * deg];
+    let (a, w) = esp_soc::devices::imu_motion::motion_script_screen(t);
     // Screen frame to QMI8658 axes (inverse of fluidbox's IMU_MAP): imu = (-y, x, z).
     ([-a[1], a[0], a[2]], [-w[1], w[0], w[2]])
 }
@@ -318,6 +301,7 @@ mod qmi8658_tests {
         assert!((g(&tilted) - 1.0).abs() < 0.01 && tilted[0..2] != sample[0..2]);
         assert_eq!(at(&mut imu, 6.5), tilted);
         assert!(g(&at(&mut imu, 10.3)) > 1.5, "a shake adds linear acceleration");
+        let sin = esp_soc::devices::imu_motion::sin;
         assert!((sin(1.0) - 1f64.sin()).abs() < 1e-7 && (sin(-4.0) - (-4f64).sin()).abs() < 1e-7);
     }
 

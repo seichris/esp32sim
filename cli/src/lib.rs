@@ -1,13 +1,15 @@
-//! esp32sim — the command line, one front end for every chip (`--chip esp32|s3|c3|c6|p4`; the `esp32sim-c3`,
-//! `esp32sim-c6` and `esp32sim-p4` binaries are `--chip c3` / `--chip c6` / `--chip p4`). Parsing and everything a run does are chip-agnostic over
+//! esp32sim — the command line, one front end for every chip (`--chip esp32|s3|c3|c6|p4|s31`; the `esp32sim-c3`,
+//! `esp32sim-c6`, `esp32sim-p4` and `esp32sim-s31` binaries are `--chip c3` / `--chip c6` / `--chip p4` / `--chip s31`). Parsing and everything a run does are chip-agnostic over
 //! `Machine<S>`; the few flags a chip owns (board, WiFi, camera, PSRAM, register presets) live in
 //! its setup function.
-use esp_soc::observers::{BlockProfile, Breakpoints, Coverage, IrqLatency, MmioHeat, PcHist, RegTrace, Trace, Vcd, Watch};
+use esp_soc::observers::{BlockProfile, Breakpoints, BusLog, Coverage, IrqLatency, MmioHeat, PcHist, RegTrace, Trace, Vcd, Watch};
+use esp_soc::board::{ConfigurableBoard, DeviceSpec};
 use esp_soc::{Machine, Soc, SocBus, Stop};
 use emu_core::{Bus, Core};
 use std::path::PathBuf;
 
 pub mod cooja;
+pub mod socket_board;
 /// The P4 and its ESP32-C6 co-processor in lock-step (`esp32p4::coproc`), as the CLI's `--coproc` runs them.
 pub use esp32p4::coproc as cosim;
 mod camera;
@@ -16,29 +18,57 @@ fn usage(chip: &str) -> ! { help(chip, 2) }
 
 /// `--help` prints this and exits 0; a usage error prints it and exits 2.
 fn help(chip: &str, code: i32) -> ! {
-    eprintln!("usage: esp32sim [--chip esp32|s3|c3|c6|p4] --boot rom|app --bootloader B.bin --ptable P.bin --app A.bin [--elf X.elf]... [options]");
+    eprintln!("usage: esp32sim [--chip esp32|s3|c3|c6|p4|s31] --boot rom|app --bootloader B.bin --ptable P.bin --app A.bin [--elf X.elf]... [options]");
     eprintln!("       esp32sim --flash-image flash.bin --boot rom [options]            (a whole flash dump instead of the three images)");
-    eprintln!("       default chip here: {}; esp32sim-c3, esp32sim-c6 and esp32sim-p4 are --chip c3 / --chip c6 / --chip p4", chip);
+    eprintln!("       default chip here: {}; esp32sim-c3/c6/p4/s31 are --chip c3 / c6 / p4 / s31", chip);
     eprintln!();
     eprintln!("  --rom F               the chip's mask ROM ELF; default: $ESP32SIM_ROM_DIR, then ~/.espressif/tools/esp-rom-elfs/*/");
-    eprintln!("                        (Espressif's, not in the tarball: tools/fetch-rom-elfs.sh DIR downloads all five)");
-    eprintln!("  --board NAME          board model (S3: atech14, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-amoled175, waveshare-cam, none;");
-    eprintln!("                        C6: waveshare-c6-lcd147, none; P4: waveshare-p4-lcd35, none; classic: ttgo-tdisplay, esp32dev, none)");
-    eprintln!("  --flash-mb N, --psram-mb N   memory sizes (S3 default 8 / 2, C3, C6 and classic 4 / 0, P4 16 / 0)");
+    eprintln!("                        (Espressif's, not in the tarball: tools/fetch-rom-elfs.sh DIR downloads all of them)");
+    eprintln!("  --board NAME          board model (S3: atech14, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-amoled175, bicino-175, waveshare-cam, stopwatch, none;");
+    eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, none; P4: waveshare-p4-lcd35, none; S31: mosaico, none;");
+    eprintln!("                        classic: ttgo-tdisplay, cyd, ulanzi-tc001, ai-thinker-cam, waveshare-ros-driver, esp32dev, none;");
+    eprintln!("                        waveshare-ros-driver,sim=HOST:PORT links a physics simulation and implies --realtime;");
+    eprintln!("                        classic, S3, C6: socket:PATH or tcp:HOST:PORT, a board in another process: docs/socket-board.md)");
+    eprintln!("  --device SPEC         (S3) with --board custom, wire one device onto the bare module; repeatable.");
+    eprintln!("                        Each bus takes only its real wiring, the trailing field being the model:");
+    eprintln!("                        I2C     BUS:ADDR:MODEL   tmp102, max30205, adxl345, ina226, amg8833, ms5611, ms5837, max30100, bmp180, bmp280, bmp388, bmp390, bma400, bmi160, bmi270, bmm150, qmc5883l, qmc5883p, lis2mdl, lsm303dlhc-accel, lsm303dlhc-mag, ft5x06, aht10, aht20, aht21, lsm6ds3, mpu6500, mpu6886, mpu9250, lis3dh, lis2dw12, sh1106, cardkb2, tcs34725, htu21d, sht21, si7021, max30102, vl6180x, pn532, serlcd, pcf8523, pcf8574, pcf8574a, mcp23008, mcp23017, drv2605l, rda5807m");
+    eprintln!("                        mpu9250 includes an AK8963 at 0x0c, enabled by INT_PIN_CFG.BYPASS_EN");
+    eprintln!("                                                 (e.g. 0:0x76:bmp280, 0:0x38:aht20, 0:0x3c:sh1106)");
+    eprintln!("                        WS2812  PIN:LEDS:ws2812  an addressable strip on an RMT data pin");
+    eprintln!("                        SPI     SCLK:MOSI:CS:DC:st7735|ili9341|ili9486|ili9488  a bit-banged DCS panel");
+    eprintln!("                        SPI     SCLK:MOSI:CS:RS:nt7534|st7565  a 128x64 monochrome panel");
+    eprintln!("                        QSPI    HOST:WIDTH:HEIGHT:XOFF:co5300  a panel on a GP-SPI host");
+    eprintln!("  --flash-mb N, --psram-mb N   memory sizes (S3 default 8 / 2, C3, C6 and classic 4 / 0, P4 16 / 0, S31 2, mosaico 16 / 16)");
     eprintln!("  --max-seconds S       stop after S emulated seconds (always give one: the run returns)");
     eprintln!("  --console usb|uart0|both|none   which consoles to print (uart0 shows the ROM and bootloader)");
+    eprintln!("  --imu-motion N        scripted sensor motion: 0 at rest, 1 the 30 s tilt/flip/shake script");
+    eprintln!("                        (amoled18-v2, amoled175, mosaico; on --board custom it drives lsm6ds3 and mpu6500/mpu6886/mpu9250 and drifts aht20)");
+    eprintln!("  --rtc-epoch S         start the board's RTC set to S (Unix seconds, UTC, 2000-2099), as a board that kept its battery (amoled175)");
     eprintln!("  --wifi ssid=…,psk=…   a virtual access point with DHCP, DNS, NTP and NAT to the host network");
+    eprintln!("  --wifi-sta ssid=…,psk=…   a virtual station that joins the guest's own access point (not the P4;");
+    eprintln!("                        with --wifi too the guest is both, AP+STA)");
+    eprintln!("  --pcap F              write the station's Ethernet frames (both ways) to pcap F (needs --wifi or --wifi-sta)");
+    eprintln!("  --hostfwd tcp|udp:H:HP-G:GP  publish a guest TCP or UDP port on the host (repeatable; needs --wifi or --wifi-sta;");
+    eprintln!("                        with --wifi-sta, through it to the guest's access point)");
     eprintln!("  --net nat,forward=IP:PORT  forward TCP on a private IPv4 or loopback address to the guest");
     eprintln!("  --script F            host actions at emulated times (button presses, touches, serial input, stop)");
+    eprintln!("  --exit-on TEXT        end the run, status 0, once the console prints TEXT (status 1 if it never does)");
+    eprintln!("  --timeout DUR         end the run after DUR of wall-clock time (5s, 500ms), status 124");
+    eprintln!("  --inject DATA, --inject-on TEXT   DATA (\\n, \\r escapes) into UART0, at the start or once UART0 printed TEXT");
+    eprintln!("  --uart-tcp H:P        UART0 bytes over TCP: esptool --port socket://H:P (with --strap for download mode);");
+    eprintln!("                        --uart1-tcp H:P the same for UART1");
     eprintln!("  --tft-png F, --wav F  save the display / the audio at the end of the run");
+    eprintln!("  --mic-wav [PORT:]F    play a 16-bit PCM WAV once into I2S RX (default controller 0), resampled");
     eprintln!("  --web PORT            serve the board UI at http://127.0.0.1:PORT/ in real time");
     eprintln!("  --elf F               symbols for logs, traces and profiles (repeatable)");
     eprintln!("  --trace-fn PREFIX, --break PC, --watch ADDR, --peek ADDR,N, --profile, --vcd F, --debug AREAS, --no-jit");
-    eprintln!("                        debugging; --no-jit is the oracle when a result looks wrong");
+    eprintln!("                        --debug AREAS logs subsystems; --no-jit is the oracle when a result looks wrong");
+    eprintln!("  --buslog F            GPIO edges as readable text (CS/RS/SCK/MOSI of bit-banged panels);");
+    eprintln!("                        pair with --debug i2c / --debug spi for a full bus trace");
     eprintln!("  --adc PIN, --adc-raw PIN=N   last ADC sample at exit / a 12-bit count into that pad");
-    eprintln!("  --sd IMG, --sd-rw IMG (P4) a card in the SD socket, copy-on-write / write-through;");
+    eprintln!("  --sd IMG, --sd-rw IMG (P4, S3) an SD card, copy-on-write / write-through;");
     eprintln!("                        --sd-prg-us N, --sd-serial HEX for its programming time and serial");
-    eprintln!("  --usb-host F          (P4) a USB host on the USB-OTG port running F; --sd-timing for timed SD");
+    eprintln!("  --usb-host F          (P4, S3, S31) a USB host on the USB-OTG port running F; --sd-timing (P4) for timed SD");
     eprintln!("  --coproc c6:KEY=V,... (P4) an ESP32-C6 co-processor on SDIO, run in lock-step");
     eprintln!("  --no-dump             skip the register dump at exit");
     eprintln!();
@@ -47,6 +77,71 @@ fn help(chip: &str, code: i32) -> ! {
 }
 
 fn usage_error(message: &str) -> ! { eprintln!("{message}"); std::process::exit(2) }
+
+/// `--timeout`: `500ms`, `5s`, `6.5s`, `2m`, `1h`; a bare number is seconds.
+fn duration(s: &str) -> Result<std::time::Duration, String> {
+    let (num, scale) = if let Some(n) = s.strip_suffix("ms") { (n, 1e-3) } else if let Some(n) = s.strip_suffix('s') { (n, 1.0) }
+        else if let Some(n) = s.strip_suffix('m') { (n, 60.0) } else if let Some(n) = s.strip_suffix('h') { (n, 3600.0) } else { (s, 1.0) };
+    let v: f64 = num.trim().parse().map_err(|_| format!("{s:?}: expected a duration such as 500ms, 5s or 2m"))?;
+    std::time::Duration::try_from_secs_f64(v * scale).map_err(|_| format!("{s:?}: expected a duration such as 500ms, 5s or 2m"))
+}
+
+/// `--inject` / `--inject-on` paired by position: (trigger, payload); the injects beyond the triggers have none.
+fn inject_plan(o: &Opts) -> Vec<(Option<String>, String)> { o.injects.iter().enumerate().map(|(i, d)| (o.inject_ons.get(i).cloned(), d.clone())).collect() }
+
+/// `--inject`: `\n`, `\r`, `\t`, `\\` and `\xNN` (00 to 7f) in the payload; any other backslash stays as typed.
+fn unescape(s: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' { out.push(c); continue; }
+        match it.next() {
+            Some('n') => out.push('\n'), Some('r') => out.push('\r'), Some('t') => out.push('\t'), Some('\\') => out.push('\\'),
+            Some('x') => {
+                let hex: String = it.by_ref().take(2).collect();
+                match u8::from_str_radix(&hex, 16) { Ok(b) if hex.len() == 2 && hex.bytes().all(|c| c.is_ascii_hexdigit()) && b < 0x80 => out.push(b as char), _ => return Err(format!("\\x{hex}: expected two hex digits from 00 to 7f")) }
+            }
+            Some(other) => { out.push('\\'); out.push(other); }
+            None => out.push('\\'),
+        }
+    }
+    Ok(out)
+}
+
+/// `SIGINT`/`SIGTERM` as a flag rather than a kill: a run that owns a persistent flash file
+/// (`--flash-file`) has to write it out before it leaves. The handler sets the flag and puts the
+/// default disposition back, both async-signal-safe, and the run loop polls the flag between chunks.
+/// A run without a flash file installs nothing and is killed exactly as before.
+#[cfg(unix)]
+mod interrupt {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    // `SIG_DFL` is 0 in every libc we build against, so the handler is installed and restored as a
+    // plain address and the handler can put the default disposition back by itself.
+    extern "C" { fn signal(signum: i32, handler: usize) -> usize; }
+    extern "C" fn note(signum: i32) {
+        PENDING.store(true, Ordering::SeqCst);
+        // Installing a handler replaced the default disposition, so a second Ctrl-C would be swallowed
+        // by a run that is stuck (a blocked accept, a write that cannot finish). One signal asks for a
+        // clean save and exit; the next one kills the process, as it would without this module.
+        unsafe { signal(signum, 0) };
+    }
+    // `SIG_IGN` is 1 in the same libcs. A signal the run was started with ignored (`nohup`, a
+    // background job of a non-interactive shell) stays ignored: it would not have stopped the run.
+    const SIG_IGN: usize = 1;
+    pub fn install() {
+        for signum in [SIGINT, SIGTERM] { unsafe { if signal(signum, note as *const () as usize) == SIG_IGN { signal(signum, SIG_IGN); } } }
+    }
+    pub fn pending() -> bool { PENDING.load(Ordering::SeqCst) }
+}
+
+#[cfg(not(unix))]
+mod interrupt {
+    pub fn install() {}
+    pub fn pending() -> bool { false }
+}
 
 fn apply_adc_raw<S: Soc>(m: &mut Machine<S>, specs: &[(u8, u16)]) {
     for &(pin, raw) in specs {
@@ -59,6 +154,9 @@ fn timing_cycles(value: &str, name: &str) -> Result<u32, String> {
 }
 
 fn validate_timing(o: &Opts) -> Result<(), String> {
+    if (o.board == "custom" || !o.devices.is_empty()) && !matches!(o.chip.as_str(), "s3" | "esp32s3") {
+        return Err("--board custom / --device require --chip s3".into());
+    }
     if o.approximate_timing && !matches!(o.chip.as_str(), "s3" | "esp32s3") {
         return Err("--approximate-timing, --approximate-memory and --approximate-cache require --chip s3".into());
     }
@@ -104,23 +202,39 @@ pub struct Opts {
     pub approximate_cache: bool,
     pub chip: String,
     pub rom: Option<PathBuf>, pub bootloader: Option<String>, pub ptable: Option<String>, pub app: Option<String>, pub elfs: Vec<String>,
-    pub flash_image: Option<String>, pub flash_at: Vec<String>, pub boot: Option<String>, pub flash_mb: Option<usize>, pub psram_mb: Option<usize>,
+    pub flash_image: Option<String>, pub flash_at: Vec<String>, pub flash_file: Option<String>, pub flash_out: Option<String>,
     /// `--flash-octal`: an octal SPI flash (ESP32-S3-WROOM-2)
     pub flash_octal: bool,
+    pub boot: Option<String>, pub flash_mb: Option<usize>, pub psram_mb: Option<usize>,
     pub mac: Option<[u8; 6]>, pub strap: Option<u32>, pub reset_cause: Option<u32>, pub efuse_regs: Option<String>, pub regs_init: Option<String>,
     /// `--sd IMAGE` (copy-on-write) or `--sd-rw IMAGE` (write-through): a card in the SD socket,
     /// with `--sd-prg-us` and `--sd-serial`
     pub sd: Option<(String, bool)>, pub sd_prg_us: Option<u64>, pub sd_serial: Option<u32>, pub sd_timing: bool,
     /// `--usb-host FILE`: a USB host on the chip's USB-OTG port, running the commands in FILE
     pub usb_host: Option<String>,
-    pub board: String, pub wifi: Option<String>, pub wifi_nearby: Vec<String>, pub ble_nearby: Vec<String>, pub ble: bool, pub ble_full: bool, pub ble_observe: bool, pub ble_scan: bool, pub net: String, pub cam_image: Option<String>, pub cam_stream: Option<String>, pub cam_size: Option<String>, pub cam_fps: f64,
+    /// `--pcap FILE`: every Ethernet frame the WiFi station sends and receives, as a pcap
+    pub pcap: Option<String>,
+    /// `--wifi-sta SPEC`: a virtual station that joins the guest's own access point
+    pub wifi_sta: Option<String>,
+    /// whether `--net` was given, which `--wifi-sta` alone refuses: it configures `--wifi`'s network
+    pub net_given: bool,
+    pub board: String, pub devices: Vec<String>, pub wifi: Vec<String>, pub wifi_nearby: Vec<String>, pub ble_nearby: Vec<String>, pub ble: bool, pub ble_full: bool, pub ble_observe: bool, pub ble_scan: bool, pub net: String, pub hostfwd: Vec<String>, pub cam_image: Option<String>, pub cam_stream: Option<String>, pub cam_size: Option<String>, pub cam_fps: f64,
     pub spi2_timing: bool, pub measured_te: bool,
+    /// `--imu-motion N`: scripted IMU motion mode for boards with an IMU model (0 at rest, 1 the 30 s handling script)
+    pub imu_motion: Option<u32>,
+    /// `--rtc-epoch S`: the board's real-time clock starts set to S, Unix seconds (UTC) in 2000 through 2099
+    pub rtc_epoch: Option<u64>,
     pub max_insns: u64, pub max_seconds: Option<f64>, pub script: Option<String>, pub serial: Option<String>,
+    /// `--exit-on TEXT`, `--timeout DURATION` (wall clock), `--inject DATA` / `--inject-on TEXT` (paired by position)
+    pub exit_on: Option<String>, pub timeout: Option<std::time::Duration>, pub injects: Vec<String>, pub inject_ons: Vec<String>,
+    /// `--uart-tcp HOST:PORT`, `--uart1-tcp HOST:PORT`: UART0 / UART1 bytes over a TCP socket (esptool's `socket://`)
+    pub uart_tcp: Option<String>, pub uart1_tcp: Option<String>,
     pub console: Option<String>, pub console_prefix: bool, pub realtime: bool, pub web_port: Option<u16>, pub web_dir: Option<String>, pub no_reboot: bool,
     pub i2s_tone: Vec<String>,
+    pub mic_wav: Vec<String>,
     pub wav: Option<String>, pub tft_png: Option<String>, pub gram_png: Option<String>, pub dump: bool,
     pub trace: bool, pub trace_from: u64, pub breaks: Vec<u32>, pub watch: Option<u32>, pub peeks: Vec<(u32, usize)>, pub pwm_pins: Vec<u8>, pub adc_pins: Vec<u8>, pub adc_raw: Vec<(u8, u16)>, pub disasms: Vec<(u32, usize)>,
-    pub profile: bool, pub profile_blocks: bool, pub coverage: Option<Option<String>>, pub irq_latency: bool, pub vcd: Option<String>,
+    pub profile: bool, pub profile_blocks: bool, pub coverage: Option<Option<String>>, pub irq_latency: bool, pub vcd: Option<String>, pub buslog: Option<String>,
     pub regstat: Option<String>, pub regtrace: Option<String>, pub regtrace_max: u64, pub regtrace_from_pc: Option<u32>,
     pub stubs: Vec<String>, pub trace_fns: Vec<String>, pub stop_exc: u64, pub log_periph: bool, pub no_jit: bool, pub debug: Vec<String>,
     /// `--cooja`: run as a Cooja-NG external mote over NDJSON on stdin/stdout (ESP32-C6 only)
@@ -147,6 +261,8 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--app" => o.app = Some(next()),
             "--elf" => o.elfs.push(next()),
             "--flash-image" => o.flash_image = Some(next()),
+            "--flash-file" => o.flash_file = Some(next()),
+            "--flash-out" => o.flash_out = Some(next()),
             "--flash-at" => o.flash_at.push(next()),
             "--boot" => o.boot = Some(next()),
             "--flash-mb" => o.flash_mb = Some(next().parse().expect("mb")),
@@ -164,10 +280,16 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--efuse-regs" => o.efuse_regs = Some(next()),
             "--regs-init" => o.regs_init = Some(next()),
             "--board" => o.board = next(),
+            "--device" => o.devices.push(next()),
             "--spi2-timing" => o.spi2_timing = true,
             "--measured-te" => o.measured_te = true,
-            "--wifi" => o.wifi = Some(next()),
+            "--imu-motion" => o.imu_motion = Some(next().parse().unwrap_or_else(|_| usage_error("--imu-motion: expected a mode number (0 rest, 1 handling script)"))),
+            "--rtc-epoch" => o.rtc_epoch = Some(next().parse().ok().filter(|s| (RTC_EPOCH_MIN..=RTC_EPOCH_MAX).contains(s))
+                .unwrap_or_else(|| usage_error(&format!("--rtc-epoch: expected Unix seconds in 2000 through 2099 ({RTC_EPOCH_MIN} to {RTC_EPOCH_MAX})")))),
+            "--wifi" => o.wifi.push(next()),
+            "--hostfwd" => o.hostfwd.push(next()),
             "--wifi-nearby" => o.wifi_nearby.push(next()),
+            "--wifi-sta" => if o.wifi_sta.replace(next()).is_some() { usage_error("--wifi-sta: one for now, a second station is not modelled") },
             "--ble-nearby" => o.ble_nearby.push(next()),
             "--ble-scan" => o.ble_scan = true,
             "--ble-observe" => o.ble_observe = true,
@@ -175,7 +297,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
                 let full = args.get(i + 1).is_some_and(|s| s == "full");
                 if full { i += 1; o.ble_full = true; } else { o.ble = true; }
             },
-            "--net" => o.net = next(),
+            "--net" => { o.net = next(); o.net_given = true; }
             "--cam-image" => o.cam_image = Some(next()),
             "--cam-stream" => o.cam_stream = Some(next()),
             "--cam-size" => o.cam_size = Some(next()),
@@ -184,13 +306,21 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--max-seconds" => o.max_seconds = Some(next().parse().expect("seconds")),
             "--script" => o.script = Some(next()),
             "--serial" => o.serial = Some(next()),
+            "--exit-on" => o.exit_on = Some(next()),
+            "--timeout" => o.timeout = Some(duration(&next()).unwrap_or_else(|e| usage_error(&format!("--timeout: {e}")))),
+            "--inject" => o.injects.push(unescape(&next()).unwrap_or_else(|e| usage_error(&format!("--inject: {e}")))),
+            "--inject-on" => o.inject_ons.push(next()),
+            "--uart-tcp" => o.uart_tcp = Some(next()),
+            "--uart1-tcp" => o.uart1_tcp = Some(next()),
             "--console" => o.console = Some(next()),
             "--console-prefix" => o.console_prefix = true,
             "--realtime" => o.realtime = true,
             "--web" => o.web_port = Some(next().parse().expect("port")),
             "--web-dir" => o.web_dir = Some(next()),
+            "--pcap" => o.pcap = Some(next()),
             "--no-reboot" => o.no_reboot = true,
             "--i2s-tone" => o.i2s_tone.push(next()),
+            "--mic-wav" => o.mic_wav.push(next()),
             "--wav" => o.wav = Some(next()),
             "--tft-png" => o.tft_png = Some(next()),
             "--gram-png" => o.gram_png = Some(next()),
@@ -217,6 +347,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--coverage-file" => o.coverage = Some(Some(next())),
             "--irq-latency" => o.irq_latency = true,
             "--vcd" => o.vcd = Some(next()),
+            "--buslog" => o.buslog = Some(next()),
             "--regstat" => o.regstat = Some(next()),
             "--regtrace" => o.regtrace = Some(next()),
             "--regtrace-max" => o.regtrace_max = next().parse().expect("n"),
@@ -238,9 +369,39 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
         }
         i += 1;
     }
+    if !o.hostfwd.is_empty() && o.wifi.is_empty() && o.wifi_sta.is_none() { usage_error("--hostfwd requires --wifi or --wifi-sta"); }
+    if o.pcap.is_some() && o.wifi.is_empty() && o.wifi_sta.is_none() { usage_error("--pcap requires --wifi or --wifi-sta"); }
+    if let Some(spec) = &o.wifi_sta {
+        if let Err(e) = esp_soc::wifi::sta::StaConfig::parse(spec) { usage_error(&format!("--wifi-sta: {e}")); }
+        if o.net_given && o.wifi.is_empty() { usage_error("--net configures the network behind --wifi's access point; with --wifi-sta alone the network is the guest's own"); }
+        // beside --wifi the two sides are told apart by address (`StationLink::rx_meta`)
+        if let (Ok(sta), Ok(aps)) = (esp_soc::wifi::sta::StaConfig::parse(spec), esp_soc::wifi::ApConfig::parse_all(&o.wifi)) {
+            if aps.iter().any(|a| a.bssid == sta.mac) { usage_error("--wifi-sta: its mac is the BSSID of a --wifi access point"); }
+        }
+        if matches!(o.chip.as_str(), "p4" | "esp32p4") { usage_error("--wifi-sta: the P4 has no WiFi of its own, and its co-processor's station is not modelled"); }
+    }
+    // through the virtual station the forwards have a NAT of their own, whatever `--wifi`'s network is
+    if !o.hostfwd.is_empty() && o.wifi_sta.is_none() && !matches!(o.net.split(',').next(), Some("nat" | "user")) { usage_error("--hostfwd requires --net nat"); }
+    for spec in &o.hostfwd {
+        if let Err(e) = hostfwd_spec(spec, o.wifi_sta.is_some()) { usage_error(&format!("--hostfwd: {e}")); }
+    }
+    if o.exit_on.as_deref() == Some("") || o.inject_ons.iter().any(String::is_empty) { usage_error("--exit-on and --inject-on need a non-empty string"); }
+    if o.inject_ons.len() > o.injects.len() { usage_error("each --inject-on needs an --inject: they pair up in the order given"); }
+    if !o.inject_ons.is_empty() && o.script.is_some() { usage_error("--inject-on with --script: the waits would hold the script back; put them in the script (waituart0, uart0)"); }
+    if o.uart_tcp.is_some() && o.uart_tcp == o.uart1_tcp && !o.uart_tcp.as_deref().is_some_and(|a| a.ends_with(":0")) { usage_error("--uart-tcp and --uart1-tcp need different addresses"); }
+    if let Some(spec) = socket_board::Endpoint::parse(&o.board) {
+        if let Err(e) = spec { usage_error(&e); }
+        if !matches!(o.chip.as_str(), "esp32" | "s3" | "esp32s3" | "c6" | "esp32c6") { usage_error("--board socket:/tcp: the classic ESP32, the S3 and the C6 so far (--chip esp32, s3 or c6)"); }
+        if o.cooja { usage_error("--board socket:/tcp: not with --cooja"); }
+        // flags for a board model in the emulator: refused before the peer gets its `hello`
+        for (flag, on) in [("--cam-image", o.cam_image.is_some()), ("--imu-motion", o.imu_motion.is_some()), ("--rtc-epoch", o.rtc_epoch.is_some()), ("--measured-te", o.measured_te)] {
+            if on { usage_error(&format!("{flag}: needs a board model in the emulator, not --board socket:/tcp:")); }
+        }
+    }
+    if o.rtc_epoch.is_some() && !matches!(o.chip.as_str(), "s3" | "esp32s3") { usage_error("--rtc-epoch: the board with a clock model is on the S3 (--board waveshare-amoled175)"); }
     if (o.ble_observe || o.ble_scan) && !o.ble_full { usage_error("BLE central/observer use requires --ble full"); }
     if o.ble_full && o.ble { usage_error("--ble full and --ble are mutually exclusive"); }
-    if o.wifi.is_none() && o.net.split(',').skip(1).any(|option| option.starts_with("forward=")) {
+    if o.wifi.is_empty() && o.net.split(',').skip(1).any(|option| option.starts_with("forward=")) {
         usage_error("--net forward requires --wifi");
     }
     if !o.ble_nearby.is_empty() {
@@ -255,21 +416,15 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             if words.next().is_none_or(|s| s.starts_with('#')) || words.next() != Some("ble") { continue }
             let command = words.collect::<Vec<_>>().join(" ").parse::<esp_soc::ble::peer::Command>()
                 .unwrap_or_else(|e| usage_error(&format!("script: line {}: {e}", ln + 1)));
-            if o.ble_full && matches!(command, esp_soc::ble::peer::Command::Discover | esp_soc::ble::peer::Command::Read(_) | esp_soc::ble::peer::Command::Write(..)) { usage_error(&format!("script: line {}: command requires HCI --ble", ln + 1)); }
+            if o.ble_full && !matches!(command, esp_soc::ble::peer::Command::Connect | esp_soc::ble::peer::Command::Disconnect | esp_soc::ble::peer::Command::CentralStop | esp_soc::ble::peer::Command::ReadUuid(..)) { usage_error(&format!("script: line {}: command requires HCI --ble", ln + 1)); }
             if !o.ble && !o.ble_full { usage_error(&format!("script: line {}: BLE requires --ble and the application ELF", ln + 1)); }
         }
     }
     o
 }
 
-/// ESP32SIM_ROM_DIR, then `~/.espressif/tools/esp-rom-elfs/*/<name>` (newest first).
-fn find_rom(name: &str) -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("ESP32SIM_ROM_DIR").map(|d| PathBuf::from(d).join(name)).filter(|p| p.is_file()) { return Some(p) }
-    let home = std::env::var("HOME").ok()?;
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(format!("{}/.espressif/tools/esp-rom-elfs", home)).ok()?.flatten().map(|e| e.path()).collect();
-    dirs.sort();
-    dirs.into_iter().rev().map(|d| d.join(name)).find(|p| p.exists())
-}
+/// ESP32SIM_ROM_DIR, then `~/.espressif/tools/esp-rom-elfs/*/<name>` (newest first); the tests use the same lookup.
+fn find_rom(name: &str) -> Option<PathBuf> { esp_soc::rom::find(name) }
 
 pub fn run_cli(default_chip: &str) {
     let args: Vec<String> = std::env::args().collect();
@@ -277,6 +432,13 @@ pub fn run_cli(default_chip: &str) {
     if o.cam_stream.is_some() != o.cam_size.is_some() { usage_error("--cam-stream and --cam-size must be supplied together"); }
     validate_timing(&o).unwrap_or_else(|e| usage_error(&e));
     if o.approximate_cache { cache_config().unwrap_or_else(|e| usage_error(&e)); }
+    // A flash target that cannot be written fails here, not after the whole run.
+    for (path, flag) in [(o.flash_file.as_deref(), "--flash-file"), (o.flash_out.as_deref(), "--flash-out")] {
+        if let Some(Err(e)) = path.map(|p| esp_soc::flash::check_writable(std::path::Path::new(p))) { usage_error(&format!("{flag}: {e}")); }
+    }
+    if (o.cooja || o.coproc.is_some()) && (o.exit_on.is_some() || o.timeout.is_some() || !o.injects.is_empty() || o.uart_tcp.is_some() || o.uart1_tcp.is_some()) {
+        usage_error("--exit-on, --timeout, --inject, --uart-tcp and --uart1-tcp are not available with --cooja or --coproc");
+    }
     if o.cooja { return run_cooja(&mut o); }
     if o.coproc.is_some() { return run_cosim(&o); }
     match o.chip.as_str() {
@@ -286,7 +448,8 @@ pub fn run_cli(default_chip: &str) {
         "c6" | "esp32c6" => { let m = setup_c6(&o); run(m, &o) }
         "p4" | "esp32p4" if p4_rev3(&o) => { let m = setup_p4::<esp32p4::RevGe3>(&o); run(m, &o) }
         "p4" | "esp32p4" => { let m = setup_p4::<esp32p4::RevLt3>(&o); run(m, &o) }
-        c => { eprintln!("--chip {}: esp32, s3, c3, c6 or p4", c); std::process::exit(2) }
+        "s31" | "esp32s31" => { let m = setup_s31(&o); run(m, &o) }
+        c => { eprintln!("--chip {}: esp32, s3, c3, c6, p4 or s31", c); std::process::exit(2) }
     }
 }
 
@@ -319,11 +482,23 @@ fn run_cooja(o: &mut Opts) {
     let dt = t0.elapsed().as_secs_f64();
     eprintln!("[cooja] {} steps, {} early yields, {} tx, {} rx ({} dropped), {} log lines; {:.3} s simulated in {:.1} s wall ({} cycles, {:.1} Mcycle/s)",
               summary.steps, summary.yields, summary.tx, summary.rx, summary.rx_dropped, summary.logs, summary.sim_ns as f64 / 1e9, dt, m.bus.cycles(), m.bus.cycles() as f64 / dt / 1e6);
-    report(&mut m, o, match summary.stopped { Some(_) => Stop::Halted, None => Stop::MaxInsns }, dt);
+    report(&mut m, o, Some(match summary.stopped { Some(_) => Stop::Halted, None => Stop::MaxInsns }), dt);
+    let saved = save_flash(&m, o);
+    drop(m);
+    if !saved { std::process::exit(1); }
 }
 
 fn set_camera_image(board: &mut esp_soc::Board, path: Option<&str>) {
     if let Some(p) = path {
+        // Baseline JPEG goes to the sensor verbatim; it is never decoded.
+        if let Some(data) = std::fs::read(p).ok().filter(|d| d.starts_with(&[0xff, 0xd8])) {
+            let jpeg = esp_soc::picture::Jpeg::parse(data).and_then(|jpeg| {
+                let (w, h, n) = (jpeg.w, jpeg.h, jpeg.bytes.len());
+                board.set_camera_jpeg(jpeg).map(|()| eprintln!("[emu] camera JPEG {p} ({w}x{h}, {n} bytes)"))
+            });
+            if let Err(e) = jpeg { eprintln!("[emu] {p}: {e}"); std::process::exit(2); }
+            return;
+        }
         match esp_soc::picture::load(p) {
             Ok(pic) => {
                 eprintln!("[emu] camera picture {} ({}x{})", p, pic.w, pic.h);
@@ -363,10 +538,14 @@ fn run_cosim_on<R: esp32p4::Revision>(o: &Opts, spec: &cosim::CoprocSpec) {
     let prefix = o.console_prefix;
     let mut cs = cosim::CoSim::new(p4, c6, cfg);
     cs.c6.borrow_mut().faults.plan = spec.faults.clone();
+    // as in `run`: a run that saves the P4's flash has to survive a signal long enough to save it
+    let signal_poll = o.flash_file.is_some();
+    if signal_poll { interrupt::install(); }
     let t0 = std::time::Instant::now();
     let stdout = std::io::stdout();
     let mut stop = Stop::Halted;
     while cs.now_ns < end_ns {
+        if signal_poll && interrupt::pending() { break; }
         let step = (cs.now_ns + 1_000_000).min(end_ns);
         let r = cs.run_until(step);
         let mut out = stdout.lock();
@@ -381,7 +560,10 @@ fn run_cosim_on<R: esp32p4::Revision>(o: &Opts, spec: &cosim::CoprocSpec) {
         if let Err(s) = r { stop = s; break; }
     }
     let dt = t0.elapsed().as_secs_f64();
-    report(&mut cs.p4, o, stop, dt);
+    let interrupted = signal_poll && interrupt::pending();
+    if interrupted { eprintln!("[emu] signal: stopping to write the flash image"); }
+    report(&mut cs.p4, o, (!interrupted).then_some(stop), dt);
+    let saved = save_flash(&cs.p4, o);
     let c = cs.c6.borrow();
     let st = &c.m.bus.periph.optional.sdio.stats;
     eprintln!("[c6] stop: {} — {} insns; ran {:.3}s of {:.3}s ({} cycles); {} exceptions, {} interrupts; {} power-ups by EN, {} chip resets",
@@ -394,6 +576,10 @@ fn run_cosim_on<R: esp32p4::Revision>(o: &Opts, spec: &cosim::CoprocSpec) {
     let late = if c.late_commands > 0 { format!(", {} commands late for the C6", c.late_commands) } else { String::new() };
     let late = if c.en_glitches > 0 { format!("{late}, {} EN pulses too short to reset the C6", c.en_glitches) } else { late };
     eprintln!("[cosim] {} slices, {} EN changes, {} P4 resets{late}{}", cs.summary.slices, cs.summary.en_changes, cs.summary.p4_resets, cs.summary.stopped.as_ref().map(|s| format!("; stopped: {s}")).unwrap_or_default());
+    drop(c);
+    drop(cs);
+    if !saved { std::process::exit(1); }
+    if interrupted { std::process::exit(130); }
 }
 
 /// The co-processor: a bare ESP32-C6 with the images of `--coproc`, booted from its ROM.
@@ -403,9 +589,10 @@ fn setup_coproc(o: &Opts, spec: &cosim::CoprocSpec) -> esp32c6::Machine {
     let mut m = esp32c6::machine(spec.mac.unwrap_or([0x40, 0x4c, 0xca, 0x00, 0x11, 0x22]), flash);
     m.bus.set_flash_size(flash);
     if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
-    if let Some(spec) = &o.wifi {
-        let (cfg, nat) = wifi_config(spec, &o.net, m.bus.debug.has("net"));
-        m.bus.attach_wifi(cfg, nat).unwrap_or_else(|e| usage_error(&format!("--wifi: {e}")));
+    if !o.wifi.is_empty() {
+        let net_log = m.bus.debug.has("net");
+        attach_wifi(&mut m.bus, o, net_log);
+        attach_net_tap(&mut m, o);
     }
     let rom = spec.rom.as_ref().map(PathBuf::from).or_else(|| find_rom(<esp32c6::C6 as Soc>::ROM_ELF))
         .unwrap_or_else(|| usage_error("--coproc: no esp32c6_rev0_rom.elf found (rom=FILE)"));
@@ -436,7 +623,20 @@ fn setup_s3(o: &Opts) -> esp32s3::Machine {
         if invalid { usage_error(message); }
     }
     let mut m = esp32s3::machine(o.mac.unwrap_or([0x44, 0x1b, 0xf6, 0x75, 0xdc, 0xe0]));
-    m.bus.board = esp32s3::board::make_board(&o.board).unwrap_or_else(|| { eprintln!("unknown board '{}' (atech14, waveshare-cam, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-amoled175, stopwatch, none)", o.board); std::process::exit(2) });
+    if o.board == "custom" {
+        let specs: Vec<DeviceSpec> = o.devices.iter().map(|s| DeviceSpec::parse(s).unwrap_or_else(|e| usage_error(&e))).collect();
+        if specs.is_empty() { usage_error("--board custom needs at least one --device SPEC (e.g. 0:0x76:bmp280, 8:12:ws2812)"); }
+        if let Err(e) = esp_soc::board::validate_specs(&specs) { usage_error(&e); }
+        let mut board = ConfigurableBoard::new(specs, esp32s3::periph::CPU_HZ);
+        if o.buslog.is_some() { board.record_buslog(); }
+        m.bus.board = Box::new(board);
+    } else {
+        if !o.devices.is_empty() { usage_error("--device requires --board custom"); }
+        m.bus.board = match socket_board::Endpoint::parse(&o.board) {
+            Some(endpoint) => socket_board::<esp32s3::S3>(endpoint),
+            None => esp32s3::board::make_board(&o.board).unwrap_or_else(|| { eprintln!("unknown board '{}' (atech14, waveshare-cam, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-amoled175, stopwatch, none, custom, socket:PATH, tcp:HOST:PORT)", o.board); std::process::exit(2) }),
+        };
+    }
     if o.measured_te {
         assert_eq!(m.bus.board.name(), "waveshare-amoled18-v2", "--measured-te requires the AMOLED V2 board");
         m.bus.board = Box::new(esp32s3::board::WaveshareAmoled18V2::with_measured_te());
@@ -444,12 +644,13 @@ fn setup_s3(o: &Opts) -> esp32s3::Machine {
     m.bus.spi2_timing = o.spi2_timing;
     m.bus.attach_board_devices();
     if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
-    if let Some(spec) = &o.wifi {
-        let (cfg, nat) = wifi_config(spec, &o.net, m.bus.debug.has("net"));
-        m.bus.attach_wifi(cfg, nat).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) });
-    }
+    let net_log = m.bus.debug.has("net");
+    if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
+    attach_wifi_station(&mut m.bus, o, net_log);
     attach_nearby_networks(&mut m.bus.periph.wifi.link, o);
     set_camera_image(&mut m.bus.board, o.cam_image.as_deref());
+    set_imu_motion(m.bus.board.as_mut(), o);
+    set_rtc_epoch(m.bus.board.as_mut(), o);
     m.bus.periph.lcd_cam.frame_cycles = (esp32s3::periph::CPU_HZ as f64 / o.cam_fps) as u64;
     let stopwatch = m.bus.board.name() == "stopwatch";
     let flash_mb = o.flash_mb.unwrap_or(if stopwatch { 16 } else { 8 });
@@ -467,6 +668,7 @@ fn setup_s3(o: &Opts) -> esp32s3::Machine {
             for w in rest.split_whitespace() { if let Ok(v) = u32::from_str_radix(w, 16) { let off = if a >= 0x6000_7000 { a - 0x6000_7000 } else { a }; m.bus.periph.efuse.ram.write(off, v); a += 4; n += 1; } }
         }
         eprintln!("[emu] loaded {} efuse words from {}", n, p);
+        m.bus.periph.route_usb_phy();   // eFuse USB_PHY_SEL may give the internal PHY to USB-OTG
     }
     if let Some(p) = &o.regs_init {
         let txt = std::fs::read_to_string(p).expect("regs-init file");
@@ -487,7 +689,7 @@ fn setup_s3(o: &Opts) -> esp32s3::Machine {
 /// left out (the access point's own SSID or BSSID) says why.
 fn attach_nearby_networks(link: &mut esp_soc::wifi::StationLink, o: &Opts) {
     if o.wifi_nearby.is_empty() { return; }
-    if o.wifi.is_none() { usage_error("--wifi-nearby needs the access point of --wifi"); }
+    if o.wifi.is_empty() { usage_error("--wifi-nearby needs the access point of --wifi"); }
     let list = esp_soc::wifi::BeaconAp::parse_all(&o.wifi_nearby).unwrap_or_else(|e| { eprintln!("--wifi-nearby: {e}"); std::process::exit(2) });
     for (b, why) in link.set_beacons(list).unwrap_or_default() {
         eprintln!("[emu] --wifi-nearby '{}' left out: it has {}", b.ssid, why);
@@ -510,35 +712,101 @@ fn fault_label(f: &cosim::Fault) -> String {
 
 /// `--wifi` and `--net MODE[,epoch=UNIX_SECONDS]`: the access point, and the NAT for `nat` (or
 /// `user`); `epoch` fixes the virtual network's clock (its SNTP answers) at power-on.
-fn wifi_config(spec: &str, net: &str, net_log: bool) -> (esp_soc::wifi::ApConfig, Option<esp_soc::nat::Nat>) {
-    let mut cfg = esp_soc::wifi::ApConfig::parse(spec).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) });
+/// Each `--wifi` spec is one joinable access point; the first one's `epoch` (or `--net`'s) is the
+/// network's clock.
+fn wifi_config(specs: &[String], net: &str, net_log: bool, hostfwd: &[String]) -> (Vec<esp_soc::wifi::ApConfig>, Option<esp_soc::nat::Nat>) {
+    let mut cfgs = esp_soc::wifi::ApConfig::parse_all(specs).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) });
     let (mode, opts) = net.split_once(',').unwrap_or((net, ""));
     let mut forward = None;
     for kv in opts.split(',').filter(|kv| !kv.is_empty()) {
         match kv.split_once('=') {
-            Some(("epoch", v)) => cfg.epoch_s = Some(esp_soc::net::parse_epoch(v).unwrap_or_else(|e| usage_error(&format!("--net: {e}")))),
+            Some(("epoch", v)) => cfgs[0].epoch_s = Some(esp_soc::net::parse_epoch(v).unwrap_or_else(|e| usage_error(&format!("--net: {e}")))),
+            // Fork only (Bicino map uploads): `forward=IP:PORT` is a `--hostfwd` to the station
+            // on the same port, bound to a private IPv4 or loopback address only. A private
+            // address also becomes the station's lease, so the guest can announce it.
             Some(("forward", v)) if forward.is_none() => {
                 let bind = v.parse::<std::net::SocketAddrV4>().unwrap_or_else(|_| usage_error("--net forward expects IPv4:PORT"));
-                if bind.port() == 0 || matches!(bind.ip().octets()[3], 0 | 255) {
-                    usage_error("--net forward needs a nonzero port and a usable station address");
+                if bind.port() == 0 || matches!(bind.ip().octets()[3], 0 | 255) || !(bind.ip().is_private() || bind.ip().is_loopback()) {
+                    usage_error("--net forward needs a nonzero port and a private IPv4 or loopback station address");
                 }
                 forward = Some(bind);
             }
-            _ => usage_error(&format!("--net: invalid or repeated option {kv:?}")),
+            _ => usage_error(&format!("--net: unknown or repeated option {kv:?} (epoch=UNIX_SECONDS, forward=IP:PORT)")),
         }
     }
     let nat = mode == "nat" || mode == "user";
-    eprintln!("[emu] virtual AP '{}' bssid {} channel {} ({})", cfg.ssid, esp_soc::wifi::mac_str(&cfg.bssid), cfg.channel, if cfg.psk.is_some() { "WPA2-PSK" } else { "open" });
-    let mut nat = nat.then(|| esp_soc::nat::Nat::new(net_log));
-    if let Some(bind) = forward {
-        let relay = nat.as_mut().unwrap_or_else(|| usage_error("--net forward requires NAT"));
-        relay.listen(bind, bind.port()).unwrap_or_else(|e| usage_error(&format!("--net forward: {e}")));
-        eprintln!("[emu] TCP listener {bind} forwards to guest port {}", bind.port());
+    for cfg in &cfgs {
+        eprintln!("[emu] virtual AP '{}' bssid {} channel {} ({})", cfg.ssid, esp_soc::wifi::mac_str(&cfg.bssid), cfg.channel, if cfg.psk.is_some() { "WPA2-PSK" } else { "open" });
     }
-    if let Some(nat) = &nat { eprintln!("[emu] NAT to the host network enabled (DNS via {}.{}.{}.{})", nat.resolver[0], nat.resolver[1], nat.resolver[2], nat.resolver[3]); }
-    let net = esp_soc::net::VirtualNet::new(false);   // its fixed addresses, for the line below
+    let station = forward.map(|bind| *bind.ip()).filter(|ip| !ip.is_loopback());
+    let mut hostfwd = hostfwd.to_vec();
+    if let Some(bind) = forward {
+        if !nat { usage_error("--net forward requires NAT"); }
+        let guest = station.unwrap_or_else(|| std::net::Ipv4Addr::from(esp_soc::net::VirtualNet::new(false).sta_ip));
+        hostfwd.push(format!("tcp:{}:{}-{}:{}", bind.ip(), bind.port(), guest, bind.port()));
+    }
+    // `--hostfwd` listens on the host sockets, so the NAT takes a `StdTransport` that already listens.
+    let nat = nat.then(|| {
+        let transport = esp_soc::nat::StdTransport::new();
+        let r = esp_soc::nat::NatTransport::resolver(&transport);
+        eprintln!("[emu] NAT to the host network enabled (DNS via {}.{}.{}.{})", r[0], r[1], r[2], r[3]);
+        let mut nat = hostfwd_nat(transport, &hostfwd, false, net_log);
+        nat.station_ip = station.map(|ip| ip.octets());
+        nat
+    });
+    let mut net = esp_soc::net::VirtualNet::new(false);   // its addresses, for the line below
+    if let Some(ip) = station { net.take_station_address(ip.octets()); }
     eprintln!("[emu] virtual network: station {}.{}.{}.{}, gateway {}.{}.{}.{} (DHCP, ARP, ICMP, DNS, NTP)", net.sta_ip[0], net.sta_ip[1], net.sta_ip[2], net.sta_ip[3], net.gw_ip[0], net.gw_ip[1], net.gw_ip[2], net.gw_ip[3]);
-    (cfg, nat)
+    (cfgs, nat)
+}
+
+/// Every `--wifi` access point, and the network behind them, on the bus's air. With `--wifi-sta`
+/// too (AP+STA) the `--hostfwd` forwards go through the virtual station to the guest's access
+/// point (`attach_wifi_station`), not to the guest's station on this network.
+fn attach_wifi<B: SocBus>(bus: &mut B, o: &Opts, net_log: bool) {
+    let hostfwd = if o.wifi_sta.is_some() { &[][..] } else { &o.hostfwd[..] };
+    let (cfgs, nat) = wifi_config(&o.wifi, &o.net, net_log, hostfwd);
+    let mut cfgs = cfgs.into_iter();
+    let first = cfgs.next().expect("at least one --wifi");
+    bus.attach_wifi(first, nat).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) });
+    for cfg in cfgs { bus.add_wifi_ap(cfg).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) }); }
+}
+
+/// `--hostfwd SPEC`; through the virtual station (`--wifi-sta`) an empty guest address, or
+/// 0.0.0.0, is the guest's own access point (`HostFwdSpec::TO_ACCESS_POINT`).
+fn hostfwd_spec(spec: &str, to_station: bool) -> Result<esp_soc::nat::HostFwdSpec, String> {
+    if to_station { esp_soc::nat::HostFwdSpec::parse_to(spec, esp_soc::nat::HostFwdSpec::TO_ACCESS_POINT) } else { esp_soc::nat::HostFwdSpec::parse(spec) }
+}
+
+/// The NAT over `transport`, listening for every `--hostfwd`.
+fn hostfwd_nat(mut transport: esp_soc::nat::StdTransport, hostfwd: &[String], to_station: bool, net_log: bool) -> esp_soc::nat::Nat {
+    for spec in hostfwd {
+        let parsed = hostfwd_spec(spec, to_station).unwrap_or_else(|e| usage_error(&format!("--hostfwd: {e}")));
+        let bound = transport.listen(&parsed).unwrap_or_else(|e| usage_error(&format!("--hostfwd {spec}: {e}")));
+        let proto = if parsed.udp { "udp" } else { "tcp" };
+        let to_ap = to_station && parsed.guest_ip == esp_soc::nat::HostFwdSpec::TO_ACCESS_POINT;
+        let guest = if to_ap { "the guest's access point".to_string() } else { std::net::Ipv4Addr::from(parsed.guest_ip).to_string() };
+        if net_log { eprintln!("[nat] hostfwd {proto} {} -> {}:{}", bound, guest, parsed.guest_port); }
+        eprintln!("[emu] hostfwd {proto} {} -> {}:{}", bound, guest, parsed.guest_port);
+    }
+    let mut nat = esp_soc::nat::Nat::with_transport(net_log, Box::new(transport));
+    nat.hostfwd = hostfwd.len() as u64;
+    nat
+}
+
+/// `--wifi-sta SPEC`: the virtual station that joins the guest's own access point, on any chip
+/// whose WiFi MAC model takes one (`SocBus::attach_wifi_station`), beside `--wifi`'s access points
+/// too (AP+STA), and with `--hostfwd` the NAT behind it that forwards host ports to the guest's
+/// access point (`SocBus::attach_nat`).
+fn attach_wifi_station<B: SocBus>(bus: &mut B, o: &Opts, net_log: bool) {
+    let Some(spec) = &o.wifi_sta else { return };
+    let cfg = esp_soc::wifi::sta::StaConfig::parse(spec).unwrap_or_else(|e| usage_error(&format!("--wifi-sta: {e}")));
+    let line = format!("[emu] virtual station {} for '{}' ({}): it joins the guest's own access point", esp_soc::wifi::mac_str(&cfg.mac), cfg.ssid, if cfg.psk.is_some() { "WPA2-PSK" } else { "open" });
+    bus.attach_wifi_station(cfg).unwrap_or_else(|e| usage_error(&format!("--wifi-sta: {e}")));
+    eprintln!("{line}");
+    if o.hostfwd.is_empty() { return; }
+    let nat = hostfwd_nat(esp_soc::nat::StdTransport::new(), &o.hostfwd, true, net_log);
+    bus.attach_nat(Some(nat), false).unwrap_or_else(|e| usage_error(&format!("--hostfwd: {e}")));
 }
 
 fn setup_c3(o: &Opts) -> esp32c3::Machine {
@@ -549,10 +817,9 @@ fn setup_c3(o: &Opts) -> esp32c3::Machine {
         m.bus.enable_ble_full(o.ble_observe).unwrap_or_else(|e| usage_error(&e));
         m.bus.periph.ble_lc.scan(o.ble_scan);
     }
-    if let Some(spec) = &o.wifi {
-        let (cfg, nat) = wifi_config(spec, &o.net, m.bus.debug.has("net"));
-        m.bus.attach_wifi(cfg, nat).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) });
-    }
+    let net_log = m.bus.debug.has("net");
+    if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
+    attach_wifi_station(&mut m.bus, o, net_log);
     attach_nearby_networks(&mut m.bus.periph.wifi.link, o);
     for (flag, on) in [("--board", o.board != "atech14" && o.board != "none"), ("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--psram-mb", o.psram_mb.is_some()), ("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the C3", flag); std::process::exit(2); }
@@ -560,44 +827,61 @@ fn setup_c3(o: &Opts) -> esp32c3::Machine {
     m
 }
 
+/// `--board socket:` / `tcp:` on chip `S`: connected, with the `hello` exchanged, or the run ends
+/// here naming the peer; a peer failure later ends the run too.
+fn socket_board<S: Soc>(endpoint: Result<socket_board::Endpoint, String>) -> esp_soc::Board {
+    let endpoint = endpoint.unwrap_or_else(|e| usage_error(&e));
+    let b = socket_board::SocketBoard::connect(&endpoint, S::NAME, S::CPU_HZ).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    Box::new(b.exit_on_failure())
+}
+
 fn setup_esp32(o: &Opts) -> esp32::Machine {
     let mut m = esp32::machine(o.mac.unwrap_or([0x24, 0x6f, 0x28, 0x00, 0x11, 0x22]), o.flash_mb.unwrap_or(4) << 20);
     m.bus.set_flash_size(o.flash_mb.unwrap_or(4) << 20);
-    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
-    let board = if o.board == "atech14" { "none" } else { &o.board };
-    m.bus.board = esp32::board::make_board(board).unwrap_or_else(|| usage_error(&format!("unknown classic ESP32 board '{board}' (none, bare, esp32dev, ttgo-tdisplay, ai-thinker-cam)")));
-    m.bus.attach_board_devices();
-    set_camera_image(&mut m.bus.board, o.cam_image.as_deref());
-    if let Some(spec) = &o.wifi {
-        let (cfg, nat) = wifi_config(spec, &o.net, m.bus.debug.has("net"));
-        m.bus.attach_wifi(cfg, nat).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) });
-    }
-    attach_nearby_networks(&mut m.bus.periph.wifi.link, o);
-    if let Some(mb) = o.psram_mb {
-        if !matches!(mb, 0 | 4) { usage_error("--psram-mb: classic ESP32 supports only 0 or 4 MiB"); }
-        m.bus.set_psram_size(mb << 20).unwrap_or_else(|e| usage_error(&e));
-    }
+    // refused before the board is made: a socket board would already have its peer's `hello`
     for (flag, on) in [("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the classic ESP32", flag); std::process::exit(2); }
     }
+    if o.psram_mb.is_some_and(|mb| !matches!(mb, 0 | 4)) { usage_error("--psram-mb: classic ESP32 supports only 0 or 4 MiB"); }
+    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
+    let board = if o.board == "atech14" { "none" } else { &o.board };
+    m.bus.board = match socket_board::Endpoint::parse(board) {
+        Some(endpoint) => socket_board::<esp32::Esp32>(endpoint),
+        None => {
+            let sim = esp32::board::sim_addr(board).unwrap_or_else(|e| usage_error(&format!("--board {board}: {e}")));
+            // a physics simulation integrates its own clock: hold the run to 1x, as --uart-tcp does
+            if sim.is_some() { m.rt.enabled = true; }
+            esp32::board::make_board(board).unwrap_or_else(|| usage_error(&format!("unknown classic ESP32 board '{board}' (none, bare, esp32dev, ttgo-tdisplay, cyd, ai-thinker-cam, ulanzi-tc001, waveshare-ros-driver, socket:PATH, tcp:HOST:PORT)")))
+        }
+    };
+    m.bus.attach_board_devices();
+    set_camera_image(&mut m.bus.board, o.cam_image.as_deref());
+    let net_log = m.bus.debug.has("net");
+    if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
+    attach_wifi_station(&mut m.bus, o, net_log);
+    attach_nearby_networks(&mut m.bus.periph.wifi.link, o);
+    if let Some(mb) = o.psram_mb { m.bus.set_psram_size(mb << 20).unwrap_or_else(|e| usage_error(&e)); }
     m
 }
 
 fn setup_c6(o: &Opts) -> esp32c6::Machine {
     let mut m = esp32c6::machine(o.mac.unwrap_or([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdc]), o.flash_mb.unwrap_or(4) << 20);
     m.bus.set_flash_size(o.flash_mb.unwrap_or(4) << 20);   // the JEDEC capacity follows the size
-    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
-    let name = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
-    match esp32c6::board::make_board(name) { Some(b) => m.bus.board = b, None => { eprintln!("--board {}: none or waveshare-c6-lcd147 on the C6", name); std::process::exit(2) } }
-    m.bus.attach_board_devices();
-    if let Some(spec) = &o.wifi {
-        let (cfg, nat) = wifi_config(spec, &o.net, m.bus.debug.has("net"));
-        m.bus.attach_wifi(cfg, nat).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) });
-    }
-    attach_nearby_networks(&mut m.bus.periph.wifi_mac.link, o);
+    // refused before the board is made: a socket board would already have its peer's `hello`
     for (flag, on) in [("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--psram-mb", o.psram_mb.is_some()), ("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the C6", flag); std::process::exit(2); }
     }
+    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
+    let name = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
+    m.bus.board = match socket_board::Endpoint::parse(name) {
+        Some(endpoint) => socket_board::<esp32c6::C6>(endpoint),
+        None => esp32c6::board::make_board(name).unwrap_or_else(|| { eprintln!("--board {}: none, waveshare-c6-lcd147, xiao-esp32c6, socket:PATH or tcp:HOST:PORT on the C6", name); std::process::exit(2) }),
+    };
+    m.bus.attach_board_devices();
+    let net_log = m.bus.debug.has("net");
+    if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
+    attach_wifi_station(&mut m.bus, o, net_log);
+    attach_nearby_networks(&mut m.bus.periph.wifi_mac.link, o);
     m
 }
 
@@ -626,10 +910,76 @@ fn setup_p4<R: esp32p4::Revision>(o: &Opts) -> esp_soc::Machine<esp32p4::Esp32p4
     let board = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
     match esp32p4::board::make_board(board) { Some(b) => m.bus.board = b, None => usage_error(&format!("--board {board}: none or waveshare-p4-lcd35 on the P4")) }
     m.bus.attach_board_devices();
-    for (flag, on) in [("--wifi", o.wifi.is_some() && o.coproc.is_none()), ("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
+    for (flag, on) in [("--wifi", !o.wifi.is_empty() && o.coproc.is_none()), ("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the P4{}", flag, if flag == "--wifi" { " (it goes to a co-processor: --coproc)" } else { "" }); std::process::exit(2); }
     }
     m
+}
+
+
+/// ESP32-S31 bare module: 2 MiB NOR + W25Q16 JEDEC by default (IDF hello image header); the
+/// Mosaico's GD25Q128 is 16 MiB.
+fn setup_s31(o: &Opts) -> esp32s31::Machine {
+    let flash = o.flash_mb.unwrap_or(if o.board == "mosaico" { 16 } else { 2 }) << 20;
+    let mut m = esp32s31::machine(o.mac.unwrap_or([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]), flash);
+    m.bus.set_flash_size(flash);
+    // The Mosaico's own flash part, else a devkit W25Q whose JEDEC capacity follows --flash-mb.
+    // Without board inputs the flash clock has no source and IDF aborts at start-up.
+    let inputs = if o.board == "mosaico" { esp32s31::soc::BoardInputs::mosaico_gd25q128() } else {
+        esp32s31::soc::BoardInputs::devkit_sized(flash)
+            .unwrap_or_else(|| usage_error(&format!("--flash-mb {}: 1, 2, 4, 8 or 16 on the S31", flash >> 20)))
+    };
+    m.bus.set_board_inputs(inputs).unwrap_or_else(|e| usage_error(&e));
+    if let Some(board) = esp32s31::board::make_board(&o.board) { m.bus.board = board; }
+    m.bus.attach_board_devices();
+    set_imu_motion(m.bus.board.as_mut(), o);
+    // SPI_FAST_FLASH_BOOT; prepare() may override with --strap.
+    if o.strap.is_none() {
+        m.bus.set_strap(0x10);
+    }
+    if !o.debug.is_empty() {
+        let mut f = esp_soc::DebugFlags::from_env();
+        for d in &o.debug { f.parse(d); }
+        m.set_debug(&f);
+    }
+    let net_log = m.bus.debug.has("net");
+    if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
+    attach_wifi_station(&mut m.bus, o, net_log);
+    for (flag, on) in [
+        ("--board", o.board != "atech14" && o.board != "none" && o.board != "mosaico"),
+        ("--cam-image", o.cam_image.is_some()),
+        ("--cam-stream", o.cam_stream.is_some()),
+        ("--cam-size", o.cam_size.is_some()),
+        ("--psram-mb", o.psram_mb.is_some()),
+        ("--flash-octal", o.flash_octal),
+        ("--efuse-regs", o.efuse_regs.is_some()),
+        ("--regs-init", o.regs_init.is_some()),
+        ("--regstat", o.regstat.is_some()),
+        ("--coproc", o.coproc.is_some()),
+    ] {
+        if on {
+            eprintln!("{flag} is not available on the S31");
+            std::process::exit(2);
+        }
+    }
+    m
+}
+
+/// `--imu-motion`: select the board's scripted IMU motion, or refuse on a board without an IMU model.
+fn set_imu_motion(board: &mut dyn esp_soc::BoardModel, o: &Opts) {
+    let Some(mode) = o.imu_motion else { return };
+    if mode > 1 { usage_error("--imu-motion: modes are 0 (at rest) and 1 (the 30 s handling script)"); }
+    if !board.set_imu_motion(mode) { usage_error(&format!("--imu-motion: board '{}' has no sensor model (waveshare-amoled18-v2, waveshare-amoled175 and custom on the S3, mosaico on the S31)", board.name())); }
+}
+
+/// 2000-01-01T00:00:00Z and 2099-12-31T23:59:59Z: the calendar the modelled RTCs hold.
+const RTC_EPOCH_MIN: u64 = 946_684_800;
+const RTC_EPOCH_MAX: u64 = 4_102_444_799;
+
+/// `--rtc-epoch`: start the board's clock set, or refuse on a board without a clock model.
+fn set_rtc_epoch(board: &mut dyn esp_soc::BoardModel, o: &Opts) {
+    let Some(seconds) = o.rtc_epoch else { return };
+    if !board.set_rtc_epoch(seconds) { usage_error(&format!("--rtc-epoch: board '{}' has no clock model it can set (waveshare-amoled175 on the S3)", board.name())); }
 }
 
 /// Everything after the chip is set up: images, boot, observers, the run, the reports.
@@ -664,15 +1014,22 @@ fn run<S: Soc>(mut m: Machine<S>, o: &Opts) {
         cmds
     });
     let t0 = std::time::Instant::now();
+    m.host.deadline = o.timeout.map(|d| t0.checked_add(d).unwrap_or_else(|| usage_error("--timeout: too long")));
     m.web_restart = !o.no_reboot;
+    // A run that saves its flash has to survive a signal long enough to save it.
+    let signal_poll = o.flash_file.is_some();
+    if signal_poll { interrupt::install(); }
     let (reboot, app) = (!o.no_reboot && boot == "rom", boot == "app");
     let (insns, ended) = match cmds { Some(cmds) => run_usb_host(&mut m, &cmds, o.max_insns, reboot, app), None => (o.max_insns, None) };
     let stop = match ended {
         Some(stop) => stop,
-        None => run_with_reboots(&mut m, insns, reboot, app),
+        None => run_with_reboots(&mut m, insns, reboot, app, signal_poll),
     };
     let dt = t0.elapsed().as_secs_f64();
-    report(&mut m, o, stop, dt);
+    let interrupted = signal_poll && interrupt::pending();
+    if interrupted { eprintln!("[emu] signal: stopping to write the flash image"); }
+    report(&mut m, o, (!interrupted).then_some(stop), dt);
+    let saved = save_flash(&m, o);
     let pending = m.bus.ble_pending_commands();
     if pending != 0 { eprintln!("[ble] {pending} command(s) still pending at end of run"); }
     if let Some(model) = approximate { eprintln!("[emu] approximate timing totals: {:?}", model.stats()); }
@@ -680,6 +1037,43 @@ fn run<S: Soc>(mut m: Machine<S>, o: &Opts) {
         eprintln!("[emu] approximate memory totals [internal, ROM, flash, PSRAM, MMIO]: {:?}", model.memory.borrow().stats);
         if let Some(cache) = &model.cache { eprintln!("[emu] approximate physical data cache: {:?}", cache.borrow().stats()); }
     }
+    // --exit-on matched: 0, as for any run that ends; --timeout: 124, as coreutils `timeout`; --exit-on never matched: 1.
+    // The machine goes first: what it writes on drop (--regtrace's buffer) is not lost to `exit`.
+    let ended = m.host.ended;
+    drop(m);
+    if !saved { std::process::exit(1); }
+    if interrupted { std::process::exit(130); }
+    match ended {
+        Some(esp_soc::HostEnd::Timeout) => std::process::exit(124),
+        None if o.exit_on.is_some() => std::process::exit(1),
+        _ => {}
+    }
+}
+
+/// Instructions between polls for a handled signal. Only a run with a `--flash-file` polls at all:
+/// without one the run is a single `Machine::run` call, exactly as before. 16 M instructions is about
+/// 0.2 s of emulated work at native speed (the JIT tiers, a loaded host and a slower guest widen it),
+/// which is the grain the report quotes as "interrupted by a signal".
+const SIGNAL_POLL_INSNS: u64 = 1 << 24;
+
+/// Write the flash where the command line asked: `--flash-file` (the persistent image, also what the
+/// next run reads) and `--flash-out` (a one-shot dump that changes nothing about the run). Both are
+/// the whole array, exactly the configured flash size.
+/// Write `--flash-file` and `--flash-out`; false if a write failed. Both are tried either way, and the
+/// caller exits 1 only after dropping the machine, so what it writes on drop (`--regtrace`) is kept.
+fn save_flash<S: Soc>(m: &Machine<S>, o: &Opts) -> bool {
+    if o.flash_file.is_none() && o.flash_out.is_none() { return true; }
+    let Some(image) = m.flash_image() else { eprintln!("[emu] flash: the model cannot report a complete image"); return true };
+    let size = image.len();
+    let mut saved = true;
+    for (path, flag) in [(o.flash_file.as_deref(), "--flash-file"), (o.flash_out.as_deref(), "--flash-out")] {
+        let Some(path) = path else { continue };
+        match esp_soc::flash::write(std::path::Path::new(path), &image) {
+            Ok(()) => eprintln!("[emu] flash: wrote {} bytes to {} ({})", size, path, flag),
+            Err(e) => { eprintln!("{}: {}", flag, e); saved = false; }
+        }
+    }
+    saved
 }
 
 /// `--usb-host`: the host's commands, each running the machine for as long as it takes, under the
@@ -726,29 +1120,56 @@ impl<S: Soc> esp_soc::usb_host::UsbPort for CliPort<'_, S> {
 /// the run (`reboot`), and for an app-mode run (`app`) when the reset was the page's Restart — the
 /// chip is reset and the app mapped and entered again, as at startup. A reset the firmware asked
 /// for still ends an app-mode run: there is no ROM to take it through.
-fn run_with_reboots<S: Soc>(m: &mut Machine<S>, mut remaining: u64, reboot: bool, app: bool) -> Stop {
+///
+/// `signal_poll` splits the run into chunks so a handled signal (`--flash-file`) is noticed while the
+/// guest is running; the chunk boundary is not a stop, so a run that is not polled behaves as before.
+fn run_with_reboots<S: Soc>(m: &mut Machine<S>, mut remaining: u64, reboot: bool, app: bool, signal_poll: bool) -> Stop {
     loop {
         let before = m.run_steps();
-        let stop = m.run(remaining);
+        let budget = if signal_poll { remaining.min(SIGNAL_POLL_INSNS) } else { remaining };
+        let stop = m.run(budget);
         remaining = remaining.saturating_sub(m.run_steps().saturating_sub(before));
-        if let Stop::SwReset = stop {
-            let cause = m.bus.reset_cause();
-            eprintln!("[emu] chip reset at t={:.3}s: cause {:#x} ({})", m.seconds(), cause, esp_periph::reset_cause_name(cause));
-            let button = m.take_button_reset();
-            if !reboot && !(button && app) { return stop; }
-            if remaining == 0 { return Stop::MaxInsns; }
-            m.reboot();
-            if !reboot {
-                match m.boot_app(0x10000) {
-                    Ok(entry) => eprintln!("[emu] restart: app entry {:#010x} {}", entry, m.sym(entry)),
-                    Err(e) => { eprintln!("[emu] restart: {}", e); return stop; }
+        if signal_poll && interrupt::pending() { return Stop::MaxInsns }
+        match stop {
+            Stop::SwReset => {
+                let cause = m.bus.reset_cause();
+                eprintln!("[emu] chip reset at t={:.3}s: cause {:#x} ({})", m.seconds(), cause, esp_periph::reset_cause_name(cause));
+                let button = m.take_button_reset();
+                if !reboot && !(button && app) { return stop; }
+                if remaining == 0 { return Stop::MaxInsns; }
+                m.reboot();
+                if !reboot {
+                    match m.boot_app(0x10000) {
+                        Ok(entry) => eprintln!("[emu] restart: app entry {:#010x} {}", entry, m.sym(entry)),
+                        Err(e) => { eprintln!("[emu] restart: {}", e); return stop; }
+                    }
                 }
             }
-        } else { return stop; }
+            // The poll budget ran out, not the run: keep going.
+            Stop::MaxInsns if signal_poll && remaining > 0 => continue,
+            other => return other,
+        }
     }
 }
 
 /// Images, boot, observers, scripts: everything before the first instruction. Returns the boot mode.
+/// The network monitor: with `--pcap` the station's Ethernet frames go to the file, and with
+/// `--wifi` and `--web` to the board page's Network panel. On a P4 run the co-processor's C6 has
+/// the station (`setup_coproc`), and only `--pcap` applies to it.
+fn attach_net_tap<S: Soc>(m: &mut Machine<S>, o: &Opts) {
+    if (o.wifi.is_empty() && o.wifi_sta.is_none()) || (o.pcap.is_none() && m.web.is_none()) { return; }
+    let mut cap = esp_soc::netcap::NetCapture::default();
+    if let Some(path) = &o.pcap {
+        let file = std::fs::File::create(path).unwrap_or_else(|e| usage_error(&format!("--pcap {path}: {e}")));
+        cap.set_pcap(Box::new(file)).unwrap_or_else(|e| usage_error(&format!("--pcap {path}: {e}")));
+        eprintln!("[emu] capturing the station's Ethernet frames to {path}");
+    }
+    if m.web.is_some() { cap.enable_live(); }
+    let tap = std::sync::Arc::new(std::sync::Mutex::new(cap));
+    if let Err(e) = m.bus.set_net_tap(tap.clone()) { usage_error(&format!("--pcap: {e}")); }
+    m.net_tap = Some(tap);
+}
+
 fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
     let rom_boot = S::ROM_BOOT_DEFAULT;
     let boot = o.boot.clone().unwrap_or_else(|| if rom_boot { "rom".into() } else { "app".into() });
@@ -764,7 +1185,29 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
     }
     // an image the model cannot run (one built for another silicon revision) stops the run before it starts
     let refuse = |path: &str, r: Result<(), String>| if let Err(e) = r { eprintln!("[emu] {path} {e}"); std::process::exit(2) };
-    if let Some(p) = &o.flash_image { let d = std::fs::read(p).expect("flash image"); refuse(p, esp_soc::load::check_flash_image::<S>(&d)); m.write_flash(0, &d).unwrap(); }
+    // The flash. `--flash-file` holds it across runs, so what the guest stores there — NVS, otadata,
+    // a filesystem — is still there when the next run starts. A file that already holds an image wins
+    // over `--flash-image`, which then only seeds a file that does not exist yet; the images below
+    // (`--bootloader`, `--ptable`, `--app`, `--flash-at`) are written on top of either.
+    let flash_size = m.flash_len();
+    let mut flash_loaded = false;
+    if let Some(path) = &o.flash_file {
+        let path = std::path::Path::new(path);
+        let existing = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        if existing > 0 {
+            let image = esp_soc::flash::read(path, flash_size).unwrap_or_else(|e| usage_error(&format!("--flash-file: {e}")));
+            // the check --flash-image gets: a dump for another silicon revision is refused, not booted
+            refuse(&path.display().to_string(), esp_soc::load::check_flash_image::<S>(&image));
+            m.write_flash(0, &image).unwrap_or_else(|e| usage_error(&format!("--flash-file: {e}")));
+            let padding = if existing == flash_size as u64 { String::new() } else { format!(", padded to {flash_size} with 0xff") };
+            eprintln!("[emu] flash: {} bytes from {} (--flash-file{padding}){}", existing, path.display(),
+                      if o.flash_image.is_some() { "; --flash-image ignored" } else { "" });
+            flash_loaded = true;
+        } else if o.flash_image.is_some() {
+            eprintln!("[emu] flash: {} has no image yet: seeded from --flash-image, written there at exit", path.display());
+        }
+    }
+    if let Some(p) = o.flash_image.as_ref().filter(|_| !flash_loaded) { let d = std::fs::read(p).expect("flash image"); refuse(p, esp_soc::load::check_flash_image::<S>(&d)); m.write_flash(0, &d).unwrap(); }
     if let Some(p) = &o.bootloader { let d = std::fs::read(p).expect("bootloader"); refuse(p, S::check_image(&d)); m.write_flash(S::BOOTLOADER_OFFSET, &d).unwrap(); }
     if let Some(p) = &o.ptable { m.write_flash(0x8000, &std::fs::read(p).expect("ptable")).unwrap(); }
     if let Some(p) = &o.app { let d = std::fs::read(p).expect("app"); refuse(p, S::check_image(&d)); m.write_flash(0x10000, &d).unwrap(); }
@@ -799,6 +1242,8 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
     }
     if let Some(p) = &o.script { m.load_script(&std::fs::read_to_string(p).unwrap_or_else(|e| usage_error(&format!("script: {e}")))).unwrap_or_else(|e| usage_error(&format!("script: {e}"))); }
     if let Some(s) = &o.serial { m.bus.serial_input(s.as_bytes()); }
+    if !o.injects.is_empty() { m.add_injections(&inject_plan(o)); }
+    m.host.exit_on = o.exit_on.clone().map(String::into_bytes);
     apply_adc_raw(m, &o.adc_raw);
     for pre in &o.trace_fns {
         let n = m.trace_fns(pre);
@@ -823,6 +1268,17 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
     m.dbg.stop_after_exceptions = o.stop_exc;
     m.console.mask = console_mask(&console);
     m.console.prefix = o.console_prefix;
+    for (uart, addr) in [(0, &o.uart_tcp), (1, &o.uart1_tcp)] {
+        let Some(addr) = addr else { continue };
+        let flag = if uart == 0 { "--uart-tcp" } else { "--uart1-tcp" };
+        let b = esp_soc::uart_tcp::UartTcp::bind(addr, uart).unwrap_or_else(|e| usage_error(&format!("{flag} {addr}: {e}")));
+        let at = b.local_addr().map_or_else(|| addr.clone(), |a| a.to_string());
+        eprintln!("[emu] UART{uart} on tcp {at}: connect with socket://{at}");
+        m.host.uart_tcp.push(b);
+        // the socket is polled from the real-time pacing step; UART0's bytes are the socket's, not stdout's
+        m.rt.enabled = true;
+        if uart == 0 { m.console.mask &= !2; }
+    }
     if let Some(p) = &o.regtrace { m.add_observer(Box::new(RegTrace::new(std::fs::File::create(p).expect("regtrace file"), o.regtrace_max, o.regtrace_from_pc))); }
     if let Some(port) = o.web_port {
         let dir = o.web_dir.clone().unwrap_or_else(|| { let exe = std::env::current_exe().unwrap(); let mut d = exe.parent().unwrap().to_path_buf(); for _ in 0..3 { if d.join("web").exists() { break; } d = d.parent().unwrap().to_path_buf(); } d.join("web").to_string_lossy().to_string() });
@@ -830,6 +1286,7 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
         eprintln!("[emu] board UI: http://127.0.0.1:{}/  (serving {})", port, dir);
         m.web = Some(w); m.rt.enabled = true;
     }
+    if o.coproc.is_none() { attach_net_tap(m, o); }
     if let Some(path) = &o.cam_stream {
         let (width, height) = camera::size(o.cam_size.as_deref().unwrap()).unwrap();
         let input = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -850,6 +1307,7 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
     if let Some(path) = &o.coverage { m.add_observer(Box::new(Coverage::new(path.clone()))); }
     if o.irq_latency { m.add_observer(Box::new(IrqLatency::new(S::CORES))); }
     if let Some(p) = &o.vcd { m.add_observer(Box::new(Vcd::new(p, S::CPU_HZ))); }
+    if let Some(p) = &o.buslog { m.add_observer(Box::new(BusLog::new(p, S::CPU_HZ))); }
     for tone in &o.i2s_tone {
         let fields: Vec<_> = tone.split(':').collect();
         let configure = || -> Result<(usize, f64, f64), String> {
@@ -861,18 +1319,29 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
         });
         if let Err(e) = result { eprintln!("--i2s-tone: {e}"); std::process::exit(2); }
     }
+    for spec in &o.mic_wav {
+        // A leading "0:" or "1:" names the controller; anything else is the path.
+        let (port, path) = match spec.split_once(':') { Some((p @ ("0" | "1"), f)) => (p.parse().unwrap(), f), _ => (0usize, spec.as_str()) };
+        let result = std::fs::read(path).map_err(|e| e.to_string())
+            .and_then(|bytes| esp_periph::i2s::parse_wav(&bytes))
+            .and_then(|(rate, frames)| m.bus.i2s_input(port).ok_or_else(|| "controller absent".to_string())?.play(frames, rate).map_err(String::from));
+        if let Err(e) = result { eprintln!("--mic-wav {spec}: {e}"); std::process::exit(2); }
+    }
 
+    if o.wav.is_some() { m.bus.keep_audio(); }
     if let Some(sec) = o.max_seconds { m.max_cycles = (sec * S::CPU_HZ as f64) as u64; }
     boot
 }
 
 /// The end-of-run report on stderr: counts, faults, peeks, observer reports, captures, registers.
-fn report<S: Soc>(m: &mut Machine<S>, o: &Opts, stop: Stop, dt: f64) {
+/// `stop` is `None` when a handled signal ended the run.
+fn report<S: Soc>(m: &mut Machine<S>, o: &Opts, stop: Option<Stop>, dt: f64) {
     let total = m.insns();
     let per: String = if S::CORES == 1 { format!("{}", total) } else { m.cores.iter().enumerate().map(|(i, c)| format!("core{} {}", i, c.insn_count())).collect::<Vec<_>>().join(" + ") };
-    eprintln!("\n[emu] stop: {:?} — {} insns in {:.1}s wall = {:.1} Minsn/s; emulated {:.3}s ({} cycles); {} exceptions, {} interrupts",
-              stop, per, dt, total as f64 / dt / 1e6, m.seconds(), m.bus.cycles(), m.exceptions, m.interrupts);
-    if let Stop::Unimplemented(pc, raw) = stop {
+    let reason = match &stop { Some(stop) => format!("{:?}", stop), None => "interrupted by a signal".to_string() };
+    eprintln!("\n[emu] stop: {} — {} insns in {:.1}s wall = {:.1} Minsn/s; emulated {:.3}s ({} cycles); {} exceptions, {} interrupts",
+              reason, per, dt, total as f64 / dt / 1e6, m.seconds(), m.bus.cycles(), m.exceptions, m.interrupts);
+    if let Some(Stop::Unimplemented(pc, raw)) = stop {
         if let Ok(b) = m.bus.fetch(pc) { eprintln!("[emu] unimplemented at {:08x} {}: {} (raw {:#x})", pc, m.sym(pc), m.cores[0].disasm(pc, b), raw); }
     }
     if let Some((a, w)) = m.bus.last_fault() { eprintln!("[emu] last bus fault: {} {:#010x}", if w { "write" } else { "read" }, a); }
@@ -893,7 +1362,19 @@ fn report<S: Soc>(m: &mut Machine<S>, o: &Opts, stop: Stop, dt: f64) {
     { let r = m.reports(); if !r.is_empty() { eprintln!("{}", r); } }
     eprintln!("{}", m.irq_report());
     if let Some(w) = &o.wav { match m.write_wav(w) { Ok(n) => eprintln!("[emu] wrote {} samples ({:.2} s) to {}", n, n as f64 / m.bus.audio().1 as f64, w), Err(e) => eprintln!("[emu] wav: {}", e) } }
-    { let r = m.bus.report(); if !r.is_empty() { eprintln!("{}", r); } }
+    { let r = m.bus.report(); if !r.is_empty() {
+        eprintln!("{}", r);
+        // `--buslog F` collects GPIO edges in F via the BusLog observer; append the board's
+        // decoded bit-bang SPI transactions to the same file so an LLM reads one artifact.
+        if let Some(path) = &o.buslog {
+            use std::io::Write;
+            if let Ok(f) = std::fs::OpenOptions::new().append(true).open(path) {
+                let mut f = f;
+                let _ = writeln!(f, "\n# decoded bus transactions");
+                for line in r.lines().filter(|l| l.starts_with("[buslog]")) { let _ = writeln!(f, "{}", line); }
+            }
+        }
+    } }
     { let st: Vec<(u64, u64, u64, usize)> = m.cores.iter().filter_map(|c| c.code_cache_stats()).collect();
       if m.vq_stats[0] > 0 { eprintln!("[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = {:?}", m.vq_stats); }
       if st.iter().any(|s| s.0 > 0) { let b0 = st[0]; let b1 = st.get(1).copied().unwrap_or((0, 0, 0, 0)); eprintln!("[emu] blocks: {} built ({} cache flushes) core0, {} ({}) core1; jit: {} compiled, {} KB code", b0.0, b0.1, b1.0, b1.1, b0.2 + b1.2, (b0.3 + b1.3) / 1024); } }

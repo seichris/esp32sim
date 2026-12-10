@@ -9,7 +9,7 @@
 //! answers everything on the local subnet.
 
 pub(crate) mod packet;
-use packet::{checksum, ethernet, ip_packet, transport_checksum, udp_packet, GATEWAY_MAC};
+use packet::{checksum, dns_question, dns_reply, ethernet, ip_packet, transport_checksum, udp_packet, GATEWAY_MAC};
 
 /// `epoch=S` as `--wifi` and `--net` take it: seconds since 1970, at most 32 bits of them
 /// (2106-02-07), so the network's clock in microseconds never overflows.
@@ -26,7 +26,8 @@ pub struct VirtualNet {
     pub log: bool,
     /// user-mode NAT to the host's network; None keeps everything inside the emulated subnet
     pub nat: Option<crate::nat::Nat>,
-    forward_station: Option<[u8; 6]>,
+    /// answer SNTP here even with a NAT (the host's clock), instead of relaying it
+    pub local_ntp: bool,
     pub dhcp_acks: u64,
     pub dns_answers: u64,
     pub ntp_answers: u64,
@@ -34,6 +35,8 @@ pub struct VirtualNet {
     pub arp_replies: u64,
     pub pings: u64,
     pub unhandled: u64,
+    /// Station MAC from frames the guest sent, so inbound NAT SYNs can be addressed.
+    pub sta_mac: [u8; 6],
     now_us: u64,
     /// the network's clock at power-on, microseconds since 1970: SNTP answers it plus emulated
     /// time, so a run that asks for the time is the same every time. Without one, the host's
@@ -51,25 +54,27 @@ impl VirtualNet {
     pub fn new(log: bool) -> Self {
         VirtualNet { gw_mac: GATEWAY_MAC, gw_ip: [10, 0, 2, 2], dns_ip: [10, 0, 2, 3],
                      sta_ip: [10, 0, 2, 15], mask: [255, 255, 255, 0],
-                     log, nat: None, forward_station: None, dhcp_acks: 0, dns_answers: 0, ntp_answers: 0, tcp_rejects: 0, arp_replies: 0, pings: 0, unhandled: 0, now_us: 0, epoch_us: None }
+                     log, nat: None, local_ntp: false, dhcp_acks: 0, dns_answers: 0, ntp_answers: 0, tcp_rejects: 0, arp_replies: 0, pings: 0, unhandled: 0, sta_mac: [0; 6], now_us: 0, epoch_us: None }
     }
 
-    pub(crate) fn attach_nat(&mut self, nat: Option<crate::nat::Nat>) {
-        if let Some(bind) = nat.as_ref().and_then(crate::nat::Nat::forward_address).filter(|ip| !ip.is_loopback()) {
-            // The guest announces the host listener's address over its own control channel.
-            // The virtual subnet is isolated from the physical subnet.
-            self.sta_ip = bind.octets();
-            self.gw_ip = self.sta_ip;
-            self.gw_ip[3] = if self.sta_ip[3] == 2 { 1 } else { 2 };
-            self.dns_ip = self.sta_ip;
-            self.dns_ip[3] = if self.sta_ip[3] == 3 { 4 } else { 3 };
-        }
+    /// Fork only (`--net nat,forward=`): a NAT whose `station_ip` is set moves the virtual network
+    /// onto that address's /24, so the station's lease is the host listener's address and firmware
+    /// can announce an endpoint a phone on the same LAN reaches. The gateway and DNS sit beside it,
+    /// and forwarded connections come from that gateway.
+    pub fn attach_nat(&mut self, mut nat: Option<crate::nat::Nat>) {
+        if let Some(ip) = nat.as_ref().and_then(|nat| nat.station_ip) { self.take_station_address(ip); }
+        if let Some(nat) = nat.as_mut().filter(|nat| nat.station_ip.is_some()) { nat.set_gateway_ip(self.gw_ip); }
         self.nat = nat;
     }
 
-    pub(crate) fn reset_forwarding(&mut self) {
-        self.forward_station = None;
-        if let Some(nat) = &mut self.nat { nat.clear_forwarded_connections(); }
+    /// The station's lease becomes `ip`, with the gateway (.1, or .2 if the station is .1) and DNS
+    /// (.3, or .4 if the station is .3) on the same /24.
+    pub fn take_station_address(&mut self, ip: [u8; 4]) {
+        self.sta_ip = ip;
+        self.gw_ip = ip;
+        self.gw_ip[3] = if ip[3] == 1 { 2 } else { 1 };
+        self.dns_ip = ip;
+        self.dns_ip[3] = if ip[3] == 3 { 4 } else { 3 };
     }
 
     /// Handle one Ethernet frame from the station; returns frames to send back to it.
@@ -77,6 +82,7 @@ impl VirtualNet {
         if eth.len() < 14 { return Vec::new(); }
         self.now_us = now_us;
         let mut src = [0u8; 6]; src.copy_from_slice(&eth[6..12]);
+        self.sta_mac = src;
         match be16(&eth[12..14]) {
             0x0806 => self.arp(&eth[14..], &src),
             0x0800 => self.ipv4(&eth[14..], &src),
@@ -125,12 +131,15 @@ impl VirtualNet {
         let mut dip = [0u8; 4]; dip.copy_from_slice(&p[16..20]);
         match proto {
             17 if body.len() >= 8 && be16(&body[2..4]) == 67 => self.dhcp(&body[8..], src),
+            17 if body.len() >= 8 && self.local_ntp && be16(&body[2..4]) == 123 => self.ntp(&body[8..], src, &sip, &dip, be16(&body[0..2])),
             // with NAT the flow goes out through a host socket; DNS is redirected to the host's own
             // resolver but still looks like it came from the emulated one
             17 if body.len() >= 8 && self.nat.is_some() => {
                 let (sport, dport) = (be16(&body[0..2]), be16(&body[2..4]));
-                let (host_dst, reply_src) = if dport == 53 { (self.nat.as_ref().unwrap().resolver, dip) } else { (dip, dip) };
                 let now = self.now_us;
+                // a transport that resolves names itself answers DNS
+                if dport == 53 && self.nat.as_mut().unwrap().dns_query(src, &sip, sport, &dip, &body[8..], now) { return Vec::new(); }
+                let (host_dst, reply_src) = if dport == 53 { (self.nat.as_ref().unwrap().resolver, dip) } else { (dip, dip) };
                 self.nat.as_mut().unwrap().udp_out(src, &sip, sport, &host_dst, &reply_src, dport, &body[8..], now);
                 Vec::new()
             }
@@ -191,13 +200,7 @@ impl VirtualNet {
         udp.extend_from_slice(&((8 + b.len()) as u16).to_be_bytes()); udp.extend_from_slice(&[0, 0]);   // checksum optional in IPv4
         udp.extend_from_slice(&b);
 
-        if reply_type == 5 {
-            self.dhcp_acks += 1;
-            if self.nat.as_ref().and_then(crate::nat::Nat::forward_address).is_some() {
-                if self.forward_station.is_some_and(|mac| mac != *src) { self.reset_forwarding(); }
-                self.forward_station = Some(*src);
-            }
-        }
+        if reply_type == 5 { self.dhcp_acks += 1; }
         if self.log { eprintln!("[net] DHCP {} -> {} for {}.{}.{}.{}", if msg_type == 1 { "DISCOVER" } else { "REQUEST" },
                                 if reply_type == 2 { "OFFER" } else { "ACK" },
                                 self.sta_ip[0], self.sta_ip[1], self.sta_ip[2], self.sta_ip[3]); }
@@ -214,42 +217,20 @@ impl VirtualNet {
     /// Pump the NAT's host sockets; returns frames for the guest.
     pub fn poll(&mut self, now_us: u64) -> Vec<Vec<u8>> {
         self.now_us = now_us;
-        let Some(nat) = &mut self.nat else { return Vec::new() };
-        let mut frames = nat.poll(now_us);
-        if let Some(mac) = self.forward_station {
-            frames.extend(nat.accept_forwarded(mac, self.sta_ip, self.gw_ip, now_us));
+        match &mut self.nat {
+            Some(n) => { n.set_station(self.sta_mac); n.poll(now_us) }
+            None => Vec::new(),
         }
-        frames
     }
 
     /// Answer A queries with the local resolver address, so name lookups resolve to something that
     /// exists in the emulated network (NTP in particular). AAAA is answered empty so IPv6 is skipped.
     fn dns(&mut self, q: &[u8], src: &[u8; 6], sip: &[u8; 4], dip: &[u8; 4], sport: u16) -> Vec<Vec<u8>> {
-        if q.len() < 12 || be16(&q[2..4]) & 0x8000 != 0 { return Vec::new(); }
-        let mut i = 12;
-        let mut name = String::new();
-        while i < q.len() && q[i] != 0 {
-            let l = q[i] as usize;
-            if l > 63 || i + 1 + l > q.len() { return Vec::new(); }
-            if !name.is_empty() { name.push('.'); }
-            name.push_str(&String::from_utf8_lossy(&q[i + 1..i + 1 + l]));
-            i += 1 + l;
-        }
-        if i + 5 > q.len() { return Vec::new(); }
-        let qtype = be16(&q[i + 1..i + 3]);
-        let qend = i + 5;
-        let mut r = Vec::with_capacity(qend + 16);
-        r.extend_from_slice(&q[0..2]);                                  // transaction id
-        r.extend_from_slice(&[0x81, 0x80, 0, 1]);                        // response, recursion available
-        r.extend_from_slice(&(if qtype == 1 { 1u16 } else { 0 }).to_be_bytes());   // answer count
-        r.extend_from_slice(&[0, 0, 0, 0]);
-        r.extend_from_slice(&q[12..qend]);
-        if qtype == 1 {
-            r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);      // A, TTL 60
-            r.extend_from_slice(&self.dns_ip);
-        }
+        let Some(question) = dns_question(q) else { return Vec::new() };
+        let qtype = question.qtype;
+        let r = dns_reply(&q[..question.end], qtype, &[self.dns_ip], 60, 0);
         self.dns_answers += 1;
-        if self.log { eprintln!("[net] DNS {} {} -> {}", name, if qtype == 1 { "A" } else { "AAAA" },
+        if self.log { eprintln!("[net] DNS {} {} -> {}", question.name, if qtype == 1 { "A" } else { "AAAA" },
                                 if qtype == 1 { format!("{}.{}.{}.{}", self.dns_ip[0], self.dns_ip[1], self.dns_ip[2], self.dns_ip[3]) } else { "(none)".into() }); }
         let udp = udp_packet(dip, sip, 53, sport, &r);
         vec![self.frame(src, 0x0800, &ip_packet(17, dip, sip, &udp))]
@@ -327,39 +308,28 @@ mod tests {
     }
 
     #[test]
-    fn inbound_listener_waits_for_dhcp_and_relearns_the_station_after_reset() {
-        let wait_for_syn = |net: &mut VirtualNet, now_us| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            loop {
-                let frames = net.poll(now_us);
-                if !frames.is_empty() { return frames; }
-                assert!(std::time::Instant::now() < deadline, "forwarded SYN timed out");
-                std::thread::yield_now();
-            }
-        };
+    fn a_forward_station_address_moves_the_lease_gateway_and_dns() {
         let mut nat = crate::nat::Nat::new(false);
-        let bind = nat.listen("127.0.0.1:0".parse().unwrap(), 8080).unwrap();
+        nat.station_ip = Some([192, 168, 1, 50]);
         let mut net = VirtualNet::new(false);
         net.attach_nat(Some(nat));
-        let _first = std::net::TcpStream::connect(bind).unwrap();
-        assert!(net.poll(0).is_empty());
+        assert_eq!((net.sta_ip, net.gw_ip, net.dns_ip), ([192, 168, 1, 50], [192, 168, 1, 1], [192, 168, 1, 3]));
         let mut request = vec![0; 240];
         request[0..3].copy_from_slice(&[1, 1, 6]);
         request[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
         request.extend_from_slice(&[53, 1, 3, 255]);
-        let station = [0x02, 1, 2, 3, 4, 5];
-        assert_eq!(net.dhcp(&request, &station).len(), 1);
-        let syn = wait_for_syn(&mut net, 1);
-        assert_eq!(syn.len(), 1);
-        assert_eq!(&syn[0][..6], &station);
-        assert_eq!(&syn[0][30..34], &net.sta_ip);
-        net.reset_forwarding();
-        assert_eq!(net.nat.as_ref().unwrap().tcp_flow_counts().active, 0);
-        let _second = std::net::TcpStream::connect(bind).unwrap();
-        assert!(net.poll(2).is_empty());
-        let other_station = [0x02, 5, 4, 3, 2, 1];
-        assert_eq!(net.dhcp(&request, &other_station).len(), 1);
-        assert_eq!(&wait_for_syn(&mut net, 3)[0][..6], &other_station);
+        let ack = net.dhcp(&request, &[0x02, 1, 2, 3, 4, 5]);
+        assert_eq!(ack.len(), 1);
+        // the lease (yiaddr) is the forward's address
+        assert_eq!(&ack[0][14 + 20 + 8 + 16..14 + 20 + 8 + 20], &[192, 168, 1, 50]);
+        let mut beside = VirtualNet::new(false);
+        beside.take_station_address([10, 1, 1, 1]);
+        assert_eq!((beside.gw_ip, beside.dns_ip), ([10, 1, 1, 2], [10, 1, 1, 3]));
+        beside.take_station_address([10, 1, 1, 3]);
+        assert_eq!((beside.gw_ip, beside.dns_ip), ([10, 1, 1, 1], [10, 1, 1, 4]));
+        let mut plain = VirtualNet::new(false);
+        plain.attach_nat(Some(crate::nat::Nat::new(false)));
+        assert_eq!(plain.sta_ip, [10, 0, 2, 15], "without a forward the subnet stays");
     }
 
     #[test]

@@ -84,11 +84,28 @@ impl esp_soc::SocBus for SocBus {
     fn ble_enabled(&self) -> bool { !self.ble.hooks.is_empty() }
     fn ble_pending_commands(&self) -> usize { self.ble.session.pending_commands() }
     fn ble_command(&mut self, command: &str) -> Result<(), String> { self.ble.command(command, self.cycles, periph::CPU_HZ) }
+    fn ble_keep_log(&mut self) { self.ble.lines.keep(); }
+    fn ble_log_take(&mut self) -> Option<String> { self.ble.lines.take() }
+    fn ble_att_claim(&mut self) { self.ble.session.claim_att() }
+    fn ble_att_deliver(&mut self, deliver: &mut dyn FnMut(&esp_soc::ble::peer::AttEvent) -> bool) { self.ble.session.deliver_att(deliver) }
     fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> { self.ble.set_nearby(list, self.cycles, periph::CPU_HZ) }
+    fn set_net_tap(&mut self, tap: esp_soc::netcap::NetTap) -> Result<(), String> {
+        self.periph.wifi.link.set_tap(tap);
+        Ok(())
+    }
+    fn add_wifi_ap(&mut self, cfg: esp_soc::wifi::ApConfig) -> Result<(), String> {
+        self.periph.wifi.link.add_ap(cfg, &self.debug)
+    }
+    fn attach_wifi_station(&mut self, cfg: esp_soc::wifi::sta::StaConfig) -> Result<(), String> {
+        let log = self.debug.has("wifi-frames");
+        self.periph.wifi.link.attach_station(esp_soc::wifi::sta::VirtualSta::new(cfg, log))
+    }
     fn attach_wifi(&mut self, cfg: esp_soc::wifi::ApConfig, nat: Option<esp_soc::nat::Nat>) -> Result<(), String> {
         self.periph.wifi.link.attach_new(cfg, nat, &self.debug);
         Ok(())
     }
+    fn wifi_nearby(&mut self, list: Vec<esp_soc::wifi::BeaconAp>) -> Result<Vec<(esp_soc::wifi::BeaconAp, &'static str)>, String> { self.periph.wifi.link.set_beacons(list).ok_or_else(|| "no virtual access point".to_string()) }
+    fn attach_nat(&mut self, nat: Option<esp_soc::nat::Nat>, local_ntp: bool) -> Result<(), String> { self.periph.wifi.link.set_nat(nat, local_ntp) }
     fn set_ethernet_relay(&mut self, enabled: bool) -> Result<(), String> {
         self.periph.wifi.link.set_relay(enabled);
         Ok(())
@@ -104,10 +121,15 @@ impl esp_soc::SocBus for SocBus {
         cycles.saturating_mul(2).saturating_sub(self.clock_half).div_ceil(self.periph.cpu_scale_half())
     }
     fn next_deadline(&self) -> Option<u64> {
+        // A held UART interrupt is released by re-derivations: an idle core advances one cycle per round meanwhile.
+        // Tested first, so the common case pays one compare and no extra `chain` (the idle loop asks every round).
+        if self.ena_hold != 0 { return Some(1); }
         let timer = match self.periph.cycles_until_timer() {
             u32::MAX => None,
             n => Some(self.cpu_cycles_for_bus(u64::from(n)).max(1)),
         };
+        let uart = self.periph.uart_input_deadline().map(|n| self.cpu_cycles_for_bus(n).max(1));
+        let timer = timer.into_iter().chain(uart).min();
         if !self.pins_active { return timer; }
         timer.into_iter().chain(self.board.next_deadline().map(|n| self.cpu_cycles_for_bus(n.saturating_sub(self.cycles)).max(1))).min()
     }
@@ -115,6 +137,13 @@ impl esp_soc::SocBus for SocBus {
         &mut self.irq_dirty
     }
     fn refresh_irq(&mut self) -> bool {
+        // A newly enabled UART interrupt (`ENA_HOLD`): keep the lines dirty, so the next step ends (after one
+        // instruction in the interpreter, at the next load, store or block end in the native JIT) and re-derives them,
+        // until the held bits are released.
+        if self.ena_hold != 0 {
+            self.ena_hold -= 1;
+            if self.ena_hold == 0 { for u in &mut self.periph.uart { u.release(); } } else { self.irq_dirty = true; }
+        }
         true
     }
     fn misc(&mut self) -> &mut Misc {
@@ -126,6 +155,11 @@ impl esp_soc::SocBus for SocBus {
     fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> {
         SocBus::write_flash(self, offset, data)
     }
+    fn read_flash(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        self.flash.get(offset..).and_then(|tail| tail.get(..len))
+    }
+    fn flash_len(&self) -> usize { self.flash.len() }
+    fn flash_patch(&self) -> Option<(usize, &[u8])> { self.ble.original_flash.as_ref().map(|(off, bytes)| (*off, bytes.as_slice())) }
     fn boot_app(&mut self, _app_off: usize) -> Result<u32, String> {
         Err("boot from ROM on the classic ESP32".into())
     }
@@ -133,7 +167,7 @@ impl esp_soc::SocBus for SocBus {
         self.deep_sleep = false;
         self.reset_psram();
         self.ble.restore_flash(&mut self.flash);
-        self.ble.reset();
+        self.ble.reset(self.cycles, periph::CPU_HZ);
         let cause = self.periph.rtc.0.reset_cause;
         let mut old = std::mem::replace(&mut self.periph, Peripherals::new(mac));
         for port in 0..2 { self.periph.i2s[port].inner.keep_rx_input(&mut old.i2s[port].inner); }
@@ -152,7 +186,12 @@ impl esp_soc::SocBus for SocBus {
         // ESP-IDF v5.5.4 esp32/rtc_cntl_reg.h:1615: WDTCONFIG0, not S3's +0x98.
         self.periph.rtc.0.ram.write(0x8c, 0);
         self.periph.rtc.0.reset_cause = cause;
+        self.board.guest_reset(self.cycles, cause);
         self.attach_board_devices();
+        for area in self.debug.iter() {
+            esp_periph::Dispatch::debug(&mut self.periph, area, true);
+        }
+        self.periph.misc.log_all = self.debug.has("mmio");
         cause
     }
     fn sw_reset(&self) -> bool {
@@ -186,6 +225,7 @@ impl esp_soc::SocBus for SocBus {
             self.irq_dirty = true;
         }
     }
+    fn uart_input_room(&self, n: usize) -> usize { self.periph.uart.get(n).map_or(0, |u| u.0.input_room()) }
     fn gpio_release_input(&mut self, pin: u8) { self.periph.gpio.release_input(pin); self.ext0_wake(); self.irq_dirty = true; }
     fn gpio_state(&self, pin: u8) -> Option<esp_soc::GpioState> {
         // IDF v5.5.4 soc_caps.h:182 excludes 24 and 28–31. GPIO20 is only
@@ -196,6 +236,10 @@ impl esp_soc::SocBus for SocBus {
         Some(esp_soc::GpioState::new( gpio.gpio.out & (1 << pin) != 0,
             gpio.gpio.enable & (1 << pin) != 0,
             pin < 34 && mux & (1 << 8) != 0, pin < 34 && mux & (1 << 7) != 0))
+    }
+    fn touch_input(&mut self, x: u16, y: u16, down: bool) {
+        self.board.touch(x, y, down);
+        if let Some((pin, level)) = self.board.touch_irq() { self.gpio_set_input(pin, level); }
     }
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         self.periph.gpio.set_input(pin, level);

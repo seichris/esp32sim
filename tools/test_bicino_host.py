@@ -12,6 +12,7 @@ from unittest.mock import patch
 from bicino_ble import Guest
 import bicino_bridge
 from bicino_live import WebSocket, ble_peer_lock
+import bicino
 
 
 class BicinoHostTests(unittest.TestCase):
@@ -78,3 +79,23 @@ class BicinoHostTests(unittest.TestCase):
             stack.enter_context(patch("bicino_bridge.is_running", return_value=False))
             with self.assertRaisesRegex(EOFError, "Live emulator stopped"):
                 bicino_bridge.run(None)
+
+    def test_rtc_epoch_option_and_command(self):
+        for text, value in [("now", "now"), ("none", "none"), ("946684800", 946_684_800), ("4102444799", 4_102_444_799)]:
+            self.assertEqual(bicino.rtc_epoch_value(text), value)
+        for text in ["946684799", "4102444800", "soon", "1.5"]:
+            with self.assertRaises(bicino.argparse.ArgumentTypeError):
+                bicino.rtc_epoch_value(text)
+        args = bicino.argparse.Namespace(rtc_epoch=1_727_176_181, seconds=5, script=None, emulator_arg=[])
+        with tempfile.TemporaryDirectory() as output:
+            command = bicino.command_for(args, Path("fw"), Path("rom.elf"), Path(output), {}, {"mode": "no-card-substitution"})
+        self.assertEqual(command[command.index("--rtc-epoch") + 1], "1727176181")
+        self.assertEqual(args.rtc_epoch_seconds, 1_727_176_181)
+        args.rtc_epoch = "none"
+        with tempfile.TemporaryDirectory() as output:
+            command = bicino.command_for(args, Path("fw"), Path("rom.elf"), Path(output), {}, {"mode": "no-card-substitution"})
+        self.assertNotIn("--rtc-epoch", command)
+        self.assertIsNone(args.rtc_epoch_seconds)
+        before = int(time.time())
+        args.rtc_epoch = "now"
+        self.assertTrue(before <= bicino.rtc_epoch(args) <= int(time.time()))

@@ -53,6 +53,25 @@ Things that cost real time to find out, recorded so they do not have to be found
   regression WAV was re-baselined: same sample stream, five more samples over five seconds.
 - **WebSocket sends must not block the emulator thread** — a frozen browser tab stalled
   emulation until sends moved to per-client writer threads with bounded queues.
+- **Flash is state, not only an input.** A run that loads an image and keeps nothing loses everything
+  the guest stored — NVS (its own settings, WiFi credentials), `otadata`, calibration, filesystems — so
+  a "configure once, then test" flow could not exist: the second run always booted a factory-fresh chip.
+  `--flash-file` loads the array when the file holds an image and writes it back at exit; `--flash-out`
+  is the one-shot dump. Reading the model needed `SocBus::read_flash`/`flash_len`, because `write_flash`
+  alone can only put images in, never see what the guest programmed.
+- **An image file is exactly the flash size, padded with `0xFF`.** That is what an unwritten cell reads
+  as; padding with `0x00` would make the tail look like programmed data (NVS page state, partition
+  entries), so a short file must never be zero-filled, and a file longer than the array is refused rather
+  than truncated.
+- **A flash file is written by rename, not in place.** A run that is killed mid-write would otherwise
+  leave a half image that the next run boots from; the sequence is temporary file in the same directory →
+  `sync_all` → `rename`. The rename is what makes the new image appear atomically.
+- **A signal handler sets a flag; the run loop has to poll it.** `SIGINT`/`SIGTERM` on a run that
+  owns a flash file must end at an instruction boundary, not inside a device update, so the handler stores
+  an `AtomicBool` and puts the default disposition back, so that a second signal kills (both are
+  async-signal-safe; declare `signal(2)` directly — the workspace has no dependencies), and the run is split
+  into ~16 M-instruction chunks in which the flag is read. A run without `--flash-file` keeps a single
+  `Machine::run` call, so instruction counts and goldens are unchanged.
 
 ## Boards and firmware
 - **Atech's own Pocket Synth build drives the ST7735 over hardware SPI2 and reads the encoder
@@ -96,7 +115,9 @@ Things that cost real time to find out, recorded so they do not have to be found
   the new head and retries that frame. Rewinding a *running* DMA is still wrong, for the reason above. An
   IDF 5.1 application needs this: before it, 314 of 315 frames were dropped and the station never
   authenticated; after it, association, DHCP and MQTT run (receipt:
-  [evidence/wifi-rx-handover](evidence/wifi-rx-handover/README.md)).
+  [evidence/wifi-rx-handover](evidence/wifi-rx-handover/README.md)). The S3 and the C3 share the MAC
+  model (`esp-soc/src/wifi/mac.rs`), so both follow this rule; the C6 and classic MACs restart only
+  from `rx_next == 0`.
   **Assumption of the latch:** `WifiMac::rx_handover` is cleared by the next frame that goes in, so the
   model assumes a driver publishes the next list's base *after* the current list is exhausted (the
   Arduino-ESP32 3.x blob does: 1 drop in 570 frames). A driver that published the base while the current
@@ -177,7 +198,8 @@ Things that cost real time to find out, recorded so they do not have to be found
   block interpreter it measured 1.23× (panel), 1.30× (detector), 1.37× (Atech), 1.46× (SID);
   the SID player now runs 193 Minsn/s, 2.1× real time. Decisions that mattered:
   a hand-written encoder for the ~90 instructions used, checked word-for-word against clang
-  (`cargo test encodings_match_clang`) rather than a dependency; anything not inlined calls
+  (`encodings_match_fixture`, against a fixture `external_encodings_match_clang` regenerates)
+  rather than a dependency; anything not inlined calls
   `exec_insn` for that one instruction and carries on natively, so coverage grew op by op
   with the oracle green at every step; the register window base is cached per block and
   reloaded after any helper that could rotate it; the window-overflow test is emitted once

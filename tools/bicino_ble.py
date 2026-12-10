@@ -1,14 +1,14 @@
 """Opt-in ATT client for the real guest NimBLE host, using the native live session.
 
 No credentials, application protocol, or authentication bypass lives in this transport.
-Raw guest ATT observations stay in the ignored emulator log.
+The guest's raw ATT arrives as the emulator's `ble-att` web messages (docs/cli.md, "Raw ATT
+for an external client"); link state still comes from the ignored emulator log.
 """
 import argparse
 from collections import deque
 import contextlib
 import json
 from pathlib import Path
-import re
 import struct
 import time
 import uuid
@@ -43,6 +43,10 @@ class Guest:
             self.log.seek(0, 2)
             self.resources = resources.pop_all()
         self.notifications = deque()
+        # The guest's raw ATT PDUs (bytes) and link ends (None), in order, from `ble-att` messages.
+        self.att = deque()
+        # An `att` went out on this link and its end has not been taken from `att` yet.
+        self.raw_open = False
         self.notification = notification
         self.response_timeout = response_timeout
         self.command_timeout = command_timeout
@@ -69,6 +73,8 @@ class Guest:
             self.resources.close()
 
     def command(self, value, timeout=None):
+        if value.startswith("att "):
+            self.raw_open = True
         self.ws.send({"t": "ble", "command": value})
         # Drain the web connection too: frame delivery must never accumulate indefinitely.
         deadline = time.monotonic() + (self.command_timeout if timeout is None else timeout)
@@ -79,11 +85,42 @@ class Guest:
                 raise TimeoutError("No BLE command acknowledgement; see emulator.log") from error
             if kind == 1:
                 message = json.loads(data)
+                self.keep_att(message)
                 if message.get("t") == "ble-command":
                     if not message["ok"]:
                         raise ValueError(message["error"])
                     return
         raise TimeoutError("No BLE command acknowledgement; see emulator.log")
+
+    def keep_att(self, message):
+        """Queue a `ble-att` message: a guest PDU, or None for the end of the link."""
+        if message.get("t") != "ble-att":
+            return
+        if "pdu" in message:
+            self.att.append(bytes.fromhex(message["pdu"]))
+        elif message.get("event") == "disconnected":
+            self.att.append(None)
+        elif message.get("event") == "dropped":
+            raise EOFError(f"The emulator dropped {message.get('count')} guest ATT events")
+
+    def next_att(self, deadline):
+        while not self.att:
+            kind, data = self.ws.receive(deadline)
+            if kind == 1:
+                self.keep_att(json.loads(data))
+        data = self.att.popleft()
+        if data is None:
+            self.raw_open = False
+        return data
+
+    def finish_link(self, timeout=2):
+        """Take the end of a raw link from the queue, so the next link starts without it."""
+        deadline = time.monotonic() + timeout
+        with contextlib.suppress(TimeoutError):
+            while self.raw_open:
+                self.next_att(deadline)
+        self.att.clear()
+        self.raw_open = False
 
     def next_line(self, deadline):
         while time.monotonic() < deadline:
@@ -113,6 +150,7 @@ class Guest:
     def connect(self, mtu=517):
         if self.connected:
             return
+        self.finish_link()
         self.command("connect")
         self.wait_line(lambda line: " connected handle=" in line)
         self.connected = True
@@ -132,19 +170,18 @@ class Guest:
                 self.ws = WebSocket(self.state["port"])
             self.command("disconnect", timeout=command_timeout)
             self.wait_line(lambda line: " disconnected" in line)
+            self.finish_link()
         finally:
             self.connected = False
             self.notifications.clear()
 
     def packet(self, deadline):
         while True:
-            line = self.next_line(deadline)
-            if " disconnected" in line:
+            data = self.next_att(deadline)
+            if data is None:
                 self.connected = False
                 raise EOFError("Guest disconnected; begin a fresh authenticated session")
-            match = re.search(r" att-rx ([0-9a-f]+)$", line)
-            if match:
-                data = bytes.fromhex(match[1])
+            if data:
                 if data[0] in (0x1b, 0x1d):
                     if len(data) < 3:
                         raise ValueError("Truncated ATT notification")

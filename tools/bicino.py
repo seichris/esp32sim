@@ -34,8 +34,8 @@ STORAGE = {
 LIMITATIONS = [
     STORAGE["no-card-substitution"],
     "Virtual BLE controller; a real phone uses the optional macOS BLE bridge.",
-    "AXP2101, RTC, TCA9554 and codec initialization stubs; no power/reset fidelity.",
-    "No GPS or IMU; single-contact touch only. Screen is the mounted Bicino orientation.",
+    "AXP2101, TCA9554 and codec initialization stubs; no power/reset fidelity. The PCF85063A counts emulated time from where --rtc-epoch starts it.",
+    "No GPS; the QMI8658 IMU is at rest; scripted touch drives one contact. Screen is the mounted Bicino orientation.",
     "Timing is emulator wall time, not physical ESP32 performance or battery consumption.",
 ]
 
@@ -145,6 +145,37 @@ def screen_info(path):
     return {"width": size[0], "height": size[1], "distinct_colors": len(colors), "sha256": sha(path)}
 
 
+# 2000-01-01T00:00:00Z to 2099-12-31T23:59:59Z, what the PCF85063A's calendar holds.
+RTC_EPOCH_RANGE = (946_684_800, 4_102_444_799)
+
+
+def rtc_epoch_value(text):
+    """`--rtc-epoch`: Unix seconds, `now` or `none`."""
+    if text in ("now", "none"):
+        return text
+    try:
+        seconds = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected Unix seconds, 'now' or 'none'") from None
+    if not RTC_EPOCH_RANGE[0] <= seconds <= RTC_EPOCH_RANGE[1]:
+        raise argparse.ArgumentTypeError(f"Unix seconds in 2000 through 2099 ({RTC_EPOCH_RANGE[0]} to {RTC_EPOCH_RANGE[1]})")
+    return seconds
+
+
+def add_clock_arguments(parser):
+    parser.add_argument("--rtc-epoch", type=rtc_epoch_value, default="now", metavar="SECONDS|now|none",
+                        help="Start the PCF85063A set, as a board that kept its battery: Unix seconds (UTC), "
+                             "'now' for the host's time at launch (default), or 'none' for a board without a battery")
+
+
+def rtc_epoch(args):
+    """The Unix time the board's clock starts at, or None for a board without a battery."""
+    value = getattr(args, "rtc_epoch", "now")
+    if value == "none":
+        return None
+    return int(time.time()) if value == "now" else value
+
+
 def add_storage_arguments(parser):
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument("--full-storage-probe", action="store_true", help="No substitution and no card: an empty socket")
@@ -236,7 +267,7 @@ def new_output():
 
 
 def command_for(args, firmware, rom, output, manifest, storage):
-    command = [str(ROOT / "target/release/esp32sim"), "--board", "waveshare-amoled175", "--boot", "rom",
+    command = [str(ROOT / "target/release/esp32sim"), "--board", "bicino-175", "--boot", "rom",
                "--rom", str(rom), "--flash-mb", "16", "--psram-mb", "8",
                "--bootloader", str(firmware / "bootloader.bin"), "--ptable", str(firmware / "partitions.bin"),
                "--app", str(firmware / "firmware.bin"), "--elf", str(firmware / "firmware.elf"), "--ble",
@@ -251,6 +282,9 @@ def command_for(args, firmware, rom, output, manifest, storage):
     if args.script:
         shutil.copyfile(args.script, output / "actions.txt")
         command += ["--script", str(output / "actions.txt")]
+    args.rtc_epoch_seconds = rtc_epoch(args)
+    if args.rtc_epoch_seconds is not None:
+        command += ["--rtc-epoch", str(args.rtc_epoch_seconds)]
     command += args.emulator_arg
     save(output / "command.json", command)
     (output / "command.txt").write_text(shlex.join(command) + "\n")
@@ -296,7 +330,7 @@ def capture_run(args, storage, card_fds):
         screen = {"error": str(error)}
     if args.script and re.search(r"^\s*[\d.]+\s+touch\s", args.script.read_text(), re.MULTILINE):
         # A scripted touch counts once the firmware has read the CST9217 packet reporting it.
-        contacts = re.search(r"touch_contact_reads=(\d+)", diagnostics)
+        contacts = re.search(r"touch_contact_reports=(\d+)", diagnostics)
         checks["touch_contact_read"] = bool(contacts) and int(contacts.group(1)) > 0
     if storage["mode"] == "sd-card":
         checks.update(sd_checks(serial, storage))
@@ -312,7 +346,8 @@ def capture_run(args, storage, card_fds):
               "emulator_commit": git("rev-parse", "HEAD"), "emulator_dirty": bool(git("status", "--porcelain")),
               "emulator_binary_sha256": sha(ROOT / "target/release/esp32sim"), "screen": screen,
               "limitations": limitations, "storage": {k: v for k, v in storage.items() if k != "files"},
-              "sd_failure_substitution": storage["mode"] == "no-card-substitution"}
+              "sd_failure_substitution": storage["mode"] == "no-card-substitution",
+              "rtc_epoch": args.rtc_epoch_seconds}
     save(output / "result.json", report)
     lines = [f"# Bicino 1.75 capture: {'PASS' if passed else 'FAIL'}", "",
              f"Wall time: {elapsed:.2f}s. Requested emulated time: {args.seconds:g}s.", "",
@@ -346,6 +381,7 @@ def main():
     capture.add_argument("--script", type=Path)
     capture.add_argument("--no-build", action="store_true", help="Reuse binary without checking emulator source changes")
     add_storage_arguments(capture)
+    add_clock_arguments(capture)
     capture.add_argument("--emulator-arg", action="append", default=[], help="Extra flag/value; repeat, e.g. --emulator-arg=--log-periph")
     args = parser.parse_args()
     LOCAL.mkdir(parents=True, exist_ok=True)

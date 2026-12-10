@@ -245,6 +245,7 @@ def launch(args, lock, storage, card_fds):
                  "emulator_binary_sha256": capture.sha(capture.ROOT / "target/release/esp32sim"),
                  "storage": storage, "sd_failure_substitution": storage["mode"] == "no-card-substitution",
                  **({"map_lan": f"{args.map_lan_ip}:8080"} if args.map_lan_ip is not None else {}),
+                 "rtc_epoch": args.rtc_epoch_seconds,
                  "limitations": limitations})
     worker_command = [sys.executable, str(Path(__file__).resolve()), "--session", output.name,
                       "--output", str(output), "--port", str(args.port), "--lock-fd", str(lock.fileno())]
@@ -330,6 +331,7 @@ def main():
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--script", type=Path, help="Native replay script; guest-time deterministic inputs")
     capture.add_storage_arguments(parser)
+    capture.add_clock_arguments(parser)
     parser.add_argument("--map-lan-ip", type=ipaddress.IPv4Address,
                         help="Bind map upload port 8080 on this Mac's private LAN address (simulator firmware profile)")
     parser.add_argument("--emulator-arg", action="append", default=[])

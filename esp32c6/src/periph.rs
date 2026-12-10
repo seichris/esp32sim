@@ -10,8 +10,8 @@ use crate::radio::Ieee802154;
 use crate::wifi::{ModemBb, WifiMac};
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, RegRam, WriteEffect, NO_SOURCE};
-use esp_periph::{Aes, Efuse, Gdma, Gpio, GpSpi, Ledc, LedcLayout, Mcpwm, Rsa, Sha, SpiMem, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
-use esp_periph::{RST_POWERON, RST_SW_CPU, RST_SW_SYS};
+use esp_periph::{Aes, Efuse, Gpio, GpSpi, Ledc, LedcLayout, Mcpwm, Rsa, Sha, SpiMem, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
+use esp_periph::{RST_DEEPSLEEP, RST_POWERON, RST_SW_CPU, RST_SW_SYS};
 
 pub const CPU_HZ: u64 = 160_000_000;
 pub const PERIPH_BASE: u32 = 0x6000_0000;
@@ -35,6 +35,8 @@ pub mod src {
     pub const TG1_T0: usize = 54; pub const TG1_T1: usize = 55; pub const TG1_WDT: usize = 56;
     pub const SYSTIMER_T0: usize = 57; pub const SYSTIMER_T1: usize = 58; pub const SYSTIMER_T2: usize = 59;
     pub const MCPWM0: usize = 61;
+    // IDF v5.5.4 components/soc/esp32c6/include/soc/interrupts.h, ETS_PCNT_INTR_SOURCE.
+    pub const PCNT: usize = 62;
     // IDF v5.5.4 components/soc/esp32c6/include/soc/interrupts.h:83-85.
     pub const PARLIO: usize = 63;
     // IDF v5.5.3 components/soc/esp32c6/include/soc/interrupts.h:86, ETS_SLC0_INTR_SOURCE.
@@ -174,11 +176,31 @@ pub struct LpSys {
     /// LP_TIMER: RTC slow-clock ticks since power-on and the value latched by an UPDATE
     pub slow_ticks: u64,
     pub time_latch: u64,
+    /// The HP domain is powered down in deep sleep (`SocBus::pmu_sleep_request`) until a wake resets it.
+    pub deep_sleep: bool,
+    /// PMU_SLP_WAKEUP_CNTL2 (the enabled wake sources) at entry, and the source that woke the chip,
+    /// which the bus copies to PMU_SLP_WAKEUP_STATUS0 after the reset.
+    pub wake_ena: u32,
+    pub wake_cause: u32,
 }
 impl Default for LpSys { fn default() -> Self { Self::new() } }
 impl LpSys {
     pub const CLKRST: u32 = 0x000; pub const AON: u32 = 0x400; pub const WDT: u32 = 0x800; pub const TIMER: u32 = 0xc00;
-    pub fn new() -> Self { LpSys { ram: RegRam::new(), reset_cause: RST_POWERON, sw_reset: false, slow_ticks: 0, time_latch: 0 } }
+    pub fn new() -> Self { LpSys { ram: RegRam::new(), reset_cause: RST_POWERON, sw_reset: false, slow_ticks: 0, time_latch: 0, deep_sleep: false, wake_ena: 0, wake_cause: 0 } }
+    /// PMU_LP_TIMER_WAKEUP_EN, bit 4 of PMU_SLP_WAKEUP_CNTL2 and of STATUS0 (IDF v5.5.5
+    /// esp_hw_support/port/esp32c6/private_include/pmu_bit_defs.h:17).
+    pub const LP_TIMER_WAKEUP: u32 = 1 << 4;
+    /// The LP timer's alarm 0 wakes a deep sleep. `lp_timer_hal_set_alarm_target` writes the target to
+    /// LP_TIMER_TAR0_LOW and TAR0_HIGH[15:0] and sets TAR0_HIGH.MAIN_TIMER_TAR_EN0 (bit 31): IDF v5.5.5
+    /// hal/lp_timer_hal.c:18-23, soc/esp32c6/register/soc/lp_timer_reg.h:17-43. The wake resets the
+    /// HP domain with DEEPSLEEP_RESET.
+    pub fn timer_wake(&mut self) {
+        if self.wake_ena & Self::LP_TIMER_WAKEUP == 0 || self.sw_reset { return; }
+        let high = self.ram.read(Self::TIMER + 0x04);
+        if high & (1 << 31) == 0 || self.slow_ticks < (u64::from(high & 0xffff) << 32 | u64::from(self.ram.read(Self::TIMER))) { return; }
+        self.wake_cause = Self::LP_TIMER_WAKEUP;
+        self.request_reset(RST_DEEPSLEEP);
+    }
     fn request_reset(&mut self, cause: u32) { self.reset_cause = cause; self.sw_reset = true; }
     pub fn read(&self, off: u32) -> u32 {
         match off {
@@ -202,7 +224,7 @@ impl Device for LpSys {
     fn read(&mut self, off: u32) -> u32 { LpSys::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { LpSys::write(self, off, v); WriteEffect::NONE }
     fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::RtcSlow) }
-    fn tick(&mut self, ticks: u64) { self.slow_ticks += ticks; }
+    fn tick(&mut self, ticks: u64) { self.slow_ticks += ticks; if self.deep_sleep { self.timer_wake(); } }
 }
 
 /// The C6's SPI flash controller is the shared `SpiMem` plus a few status registers of its own:
@@ -266,35 +288,9 @@ impl Device for AssistDebug {
 
 pub use esp_periph::rmt_compact::RmtCompact as RmtC6;
 
-/// The C6's GDMA: three channels with the S3's per-channel registers but the interrupt registers
-/// gathered at the front of the block (IN at 0x00 + 0x10n, OUT at 0x30 + 0x10n) and the channel
-/// blocks starting at 0x70. Mapped onto the shared model; descriptors live in SRAM.
-pub struct GdmaC6 { pub gdma: Gdma, ram: RegRam }
-impl Default for GdmaC6 { fn default() -> Self { Self::new() } }
-impl GdmaC6 {
-    pub fn new() -> Self { let mut g = Gdma::new(); g.addr_base = 0x4080_0000; GdmaC6 { gdma: g, ram: RegRam::new() } }
-    pub(crate) fn map(off: u32) -> Option<u32> {
-        // the shared (S3) layout per channel: IN conf0 0x00, conf1 0x04, [int 0x08..0x14], fifo 0x18, pop 0x1c,
-        // link 0x20, state 0x24, suc_eof 0x28, err_eof 0x2c, dscr 0x30, bf0 0x34, bf1 0x38, pri 0x44, peri_sel 0x48;
-        // OUT the same at +0x60. The C6 orders a channel block conf0, conf1, fifo, push, link, state, eof, eof_bfr, dscr, bf0, bf1, pri, peri_sel.
-        const T: [u32; 13] = [0x00, 0x04, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x44, 0x48];
-        if off < 0x30 { return Some((off / 0x10) * 0xc0 + 0x08 + off % 0x10); }
-        if off < 0x60 { let o = off - 0x30; return Some((o / 0x10) * 0xc0 + 0x68 + o % 0x10); }
-        if off == 0x64 { return Some(0x3c8); }
-        if (0x70..0x70 + 3 * 0xc0).contains(&off) {
-            let rel = off - 0x70; let (n, k) = (rel / 0xc0, rel % 0xc0);
-            if k <= 0x30 { return Some(n * 0xc0 + T[(k / 4) as usize]); }
-            if (0x60..=0x90).contains(&k) { return Some(n * 0xc0 + 0x60 + T[((k - 0x60) / 4) as usize]); }
-        }
-        None
-    }
-}
-impl Device for GdmaC6 {
-    fn read(&mut self, off: u32) -> u32 { match Self::map(off) { Some(o) => self.gdma.read(o), None => self.ram.read(off) } }
-    fn write(&mut self, off: u32, v: u32) -> WriteEffect { match Self::map(off) { Some(o) => self.gdma.write(o, v), None => self.ram.write(off, v) } WriteEffect::NONE }
-    fn irq_sources(&self) -> u64 { Device::irq_sources(&self.gdma) }
-    fn debug(&mut self, on: bool) { self.gdma.dbg = on; }
-}
+/// The C6's GDMA: three channels in the AHB layout (`esp_periph::gdma::AhbLayout::C6`),
+/// descriptors in SRAM.
+pub use esp_periph::gdma::GdmaAhb as GdmaC6;
 
 /// PCR: peripheral clock and reset control. Configuration reads back; the hardware-fixed clock
 /// tree fields read their silicon values, because the clock code derives the current CPU
@@ -397,6 +393,8 @@ pub struct Peripherals {
     clock: ClockTree<4>,
     pub ledc: Ledc,
     pub mcpwm: Mcpwm,
+    /// PCNT at 0x6001_2000 (IDF v5.5.4 soc/esp32c6/register/soc/reg_base.h DR_REG_PCNT_BASE).
+    pub pcnt: esp_periph::Pcnt,
     /// Boxed: these devices are cold unless firmware configures them.
     pub optional: Box<OptionalPeripherals>,
     /// SPI command or I2S RX pending, refreshed only when either changes.
@@ -425,6 +423,7 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0x0f "USB_SERIAL_JTAG" (usb) => [src::USB_SERIAL_JTAG];
     0x10 "INTMTX" (intmtx) => [];
     0x14 "MCPWM" optional (mcpwm) => [src::MCPWM0];
+    0x12 "PCNT" (pcnt) => [src::PCNT];
     // three channels; the model numbers its sources out 0..4 then in 0..4
     0x80 "GDMA" (gdma) => [src::DMA_OUT_CH0, src::DMA_OUT_CH0 + 1, src::DMA_OUT_CH0 + 2, NO_SOURCE, NO_SOURCE, src::DMA_IN_CH0, src::DMA_IN_CH0 + 1, src::DMA_IN_CH0 + 2, NO_SOURCE, NO_SOURCE];
     0x81 "SPI2" (spi2) => [src::GPSPI2];
@@ -470,17 +469,31 @@ impl DeviceSet for Peripherals {
     }
 }
 
+/// IO_MUX_GPIOn_REG after a reset, pin n at index n: FUN_DRV (bits 10-11) and FUN_IE/WPU/WPD
+/// (9/8/7) from the DRV and Reset columns of ESP32-C6 TRM v1.2 Table 7.12-1, MCU_SEL 0. GPIO 27
+/// reads MCU_SEL 1 (its functions 0 and 1 are both the GPIO), U0TXD (GPIO 16, Reset "4": OE, WPU)
+/// IE and WPU, and MTCK (GPIO 6, "1*": IE, WPU with EFUSE_DIS_PAD_JTAG 0) IE alone, as silicon
+/// reads them before the bootloader runs (docs/evidence/io-mux-reset). The ROM then changes the
+/// flash, SDIO and UART0 pads (on U0TXD it only sets WPU).
+const IO_MUX_RESET: [u32; 31] = [
+    0x800, 0x800, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xa00, 0xb00, 0xa00, 0xa00, 0xe00, 0xf00, 0xa00, 0xa00,
+    0xb00, 0xb00, 0xb00, 0xb00, 0xb00, 0xb00, 0xb00, 0xb00, 0xb00, 0xb00, 0xb00, 0x1800, 0xb00, 0xb00, 0xb00,
+];
+/// IO_MUX_PIN_CTRL after a reset: CLK_OUT1 15, CLK_OUT2 15, CLK_OUT3 7 (IDF v5.5.5
+/// components/soc/esp32c6/register/soc/io_mux_reg.h:313-329), as silicon reads it.
+const PIN_CTRL_RESET: u32 = 0x1def;
+
 impl Peripherals {
     pub fn new(mac: [u8; 6]) -> Self {
         Peripherals {
             adc: esp_periph::sar_adc::SarAdc::new(true, CPU_HZ),
             uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)], usb: UsbSerialJtag::new(CPU_HZ), systimer: Systimer::new(),
-            timg: [TimerGroup::new(), TimerGroup::new()], gpio: { let mut g = Gpio::new(); g.func_out_sel.fill(128); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8),
+            timg: [TimerGroup::new(), TimerGroup::new()], gpio: { let mut g = Gpio::new().with_reset_pads(&IO_MUX_RESET); g.func_out_sel.fill(128); g }, io_mux: esp_periph::gpio::io_mux_at_reset(PIN_CTRL_RESET, &IO_MUX_RESET), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6),
             efuse: efuse_c6(mac, 0, 1, 1, 0, 3),
             spi0: SpiMemC6({ let mut s = SpiMem::new(false); s.has_psram = false; s }),
             spi1: SpiMemC6({ let mut s = SpiMem::new(true); s.has_psram = false; s }),   // no PSRAM on the C6
             sha: Sha::new(), aes: Aes::new(), rsa: Rsa::new(),
-            rmt: RmtC6::new(CPU_HZ), gdma: GdmaC6::new(), spi2: GpSpi::new(), radio: Ieee802154::new(), modem_bb: ModemBb::new(), wifi_mac: WifiMac::new(),
+            rmt: RmtC6::new(CPU_HZ), gdma: GdmaC6::new(esp_periph::gdma::AhbLayout::C6, 0x4080_0000), spi2: GpSpi::new().diverting_dma_rx(), radio: Ieee802154::new(), modem_bb: ModemBb::new(), wifi_mac: WifiMac::new(),
             intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
             rng: Rng::new(), cpu_sub: RegRam::new(),
             misc: Misc::new(), spi_exec: false, clock: Self::new_clock(),

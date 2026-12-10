@@ -155,11 +155,12 @@ with the panel, the WS2812 and a BOOT button on the page (its firmware is publis
 | | |
 | --- | --- |
 | CPU | RV32IMAC, machine mode: the C3 core plus the A extension (`lr.w`/`sc.w`, the nine AMOs), `misa` says IMAC |
+| Execution | decoded blocks ([EX265](experiments.md#ex265)) and the JIT ([EX269](experiments.md#ex269)), as on the S31: `bus.rs` keeps a code version per 256-byte page of HP and LP SRAM, one for the mask ROM and one for the flash window. Every guest store to SRAM, every DMA write (GDMA descriptor write-backs and IN scatter, 802.15.4 and WiFi RX, the SDIO SLC), loaders, SPI1 program and erase commands, MMU entry and page-size changes and a reset move them. `--no-jit` runs the interpreter alone, `RV32_JIT=0` blocks without native code |
 | Interrupts | the interrupt matrix (77 sources → 31 lines) with its two front-ends: the PLIC at `0x20001000` that ESP-IDF drives and INTPRI at `0x600C5000` that the ROM uses, one state; the four `FROM_CPU` software interrupts |
 | Memory | 512 KB HP SRAM (one address space for code and data), 320 KB mask ROM, 16 KB LP SRAM, a 16 MB flash window through the 256-entry MMU programmed via SPI0's item index/content registers, page size from `MMU_POWER_CTRL` |
-| WiFi | an unmodified ESP-IDF station scans, joins the virtual access point (open or WPA2-PSK), takes a lease and talks to the virtual network or, with `--net nat`, the host's (`--wifi ssid=esp32sim,psk=esp32sim-pass`, as on the S3). The MAC model is `esp32c6/src/wifi.rs` (register map and differences from the S3 in [wifi-c6-plan.md](wifi-c6-plan.md)); the descriptors move in `bus.rs`; the access point, network, pacing and relay are the chips' shared `StationLink` (`esp-soc/src/wifi.rs`). The `wifi_station_c6` golden runs the committed `examples/c6-wifi-station` build in CI; the browser build runs it too (a manifest's `wifi`, without NAT) |
+| WiFi | an unmodified ESP-IDF station scans, joins the virtual access point (open or WPA2-PSK), takes a lease and talks to the virtual network or, with `--net nat`, the host's (`--wifi ssid=esp32sim,psk=esp32sim-pass`, as on the S3). The MAC model is `esp32c6/src/wifi.rs` (register map and differences from the S3 in [wifi-c6-plan.md](wifi-c6-plan.md)); the descriptors move in `bus.rs`; the access point, network, pacing and relay are the chips' shared `StationLink` (`esp-soc/src/wifi.rs`). The `wifi_station_c6` golden runs the committed `examples/c6-wifi-station` build in CI; the browser build runs it too (a manifest's `wifi`, without NAT). As an access point the guest is joined by `--wifi-sta`'s virtual station (WPA2, a lease from the guest): `wifi_softap_c6` runs `examples/wifi-softap` built for the C6 |
 | SDIO slave | HINF, SLC and SLCHOST (`esp32c6/src/sdio.rs`) as IDF's sdio_slave driver programs them, and the I/O card a host sees: CMD5/3/7/52/53, the CCCR, FBR and CIS, function 1's registers and FIFO onto the SLC DMA links, the interrupts both ways (source 64). A host reaches it through `SocBus::sdio_command`, `sdio_read_data` and `sdio_write_data`; the P4's co-processor is one ([esp32p4.md](esp32p4.md), "The co-processor"), running ESP-Hosted's slave |
-| Peripherals | UART0/1, USB-Serial/JTAG, systimer, TIMG0/1, GPIO, efuse, SPI0/1 flash controller, SHA/AES/RSA, L1 cache controller, PCR, the LP blocks (LP_CLKRST reset cause, LP_AON store registers and software reset, LP_TIMER, LP_WDT registers), the analog I2C master (regi2c, with the RF block's status the PHY polls), ASSIST_DEBUG's saved PC, hardware RNG; for the board: RMT (the S3 transmitter on the C6's register map), GDMA (three channels, the S3 model behind the C6's layout), GP-SPI2 with its DMA data phase; the 802.15.4 MAC: energy detect, TX and RX of whole frames with the timing of the air, its two timers (below) |
+| Peripherals | UART0/1, USB-Serial/JTAG, systimer, TIMG0/1, GPIO, efuse, SPI0/1 flash controller, SHA/AES/RSA, L1 cache controller, PCR, the LP blocks (LP_CLKRST reset cause, LP_AON store registers and software reset, LP_TIMER and its alarm 0 as a deep-sleep wake, LP_WDT registers), deep sleep (PMU SLEEP_REQ with HP_SLEEP_DIG_POWER.PD_TOP_PD_EN and the ROM's deep-sleep flag, LP_AON_STORE9 bit 0, parks the core until the LP timer wakes it with `rst:0x5` and the timer in PMU_SLP_WAKEUP_STATUS0; light sleep and the other wake sources are not modelled), the analog I2C master (regi2c, with the RF block's status the PHY polls), ASSIST_DEBUG's saved PC, hardware RNG; for the board: RMT (the S3 transmitter on the C6's register map), GDMA (three channels, the S3 model behind the C6's layout), GP-SPI2 with its DMA data phases (MOSI from GDMA, MISO into the IN channel of trigger 0); the 802.15.4 MAC: energy detect, TX and RX of whole frames with the timing of the air, its two timers (below) |
 
 Peripheral models are **shared with the C3 and S3 through `esp-periph`** where the IP is the same:
 the register-offset comparison of the IDF headers shows UART (the registers the model uses; the
@@ -181,7 +182,9 @@ $OD -d examples/hello_world-c6/build/hello_world.elf > /tmp/app.dis
 RISCV_DIS_FILES=/tmp/rom.dis:/tmp/app.dis cargo test -p riscv-rv32 --release -- --ignored external_
 ```
 
-LEDC models low-speed timers, static duty latching and GPIO-matrix frequency/duty observation through `--pwm PIN`. Hardware fades and sampled PWM edges are not modelled.
+PCNT (0x60012000, source 62) counts GPIO-matrix input edges in its four units, with limits, thresholds and zero-crossing events.
+
+LEDC models low-speed timers, duty latching, hardware fades (the gamma ranges, written through CHn_GAMMA_WR_ADDR) ending with DUTY_CHNG_END, and GPIO-matrix frequency/duty observation through `--pwm PIN`. Sampled PWM edges are not modelled.
 
 ## The 802.15.4 MAC (`esp32c6/src/radio.rs`)
 
@@ -344,6 +347,47 @@ ENERGY_SCAN_DIR=~/work/esp32/energy_scan examples/waveshare-c6-lcd147/run.sh --m
 
 `--stub` and `--trace-fn` are exact on the RISC-V chips now: the core stops at the addresses the
 machine wants to see, as the Xtensa block interpreter always did.
+
+## The board: `--board xiao-esp32c6`
+
+The Seeed Studio XIAO ESP32-C6 is a small board around the same chip: an ESP32-C6FH4 with 4 MB of
+flash and no PSRAM, a user LED on GPIO 15, the BOOT button on GPIO 9 and the RF switch on GPIO 3
+(power, low active) and GPIO 14 (the antenna). `esp32c6/src/board/xiao.rs` is the board model.
+
+The LED is **low active**: the anode goes to 3V3 through a resistor, the cathode to GPIO 15, so a
+low pin is a lit LED. The model reads the GPIO drive masks (`ENABLE` and `OUT`) with every output
+write instead of the edges, because an edge says what the pin did and the masks say what the pin
+is doing now: a released pin is high, whatever the last edge was. A firmware that blinks the pin
+the usual way lights the LED here exactly as it does on the board.
+
+```sh
+cd examples/xiao-esp32c6 && idf.py set-target esp32c6 build && cd ../..
+examples/xiao-esp32c6/run.sh --max-seconds 10
+```
+
+The blink firmware in `examples/xiao-esp32c6/` prints one line per half second and the LED
+blinks with it:
+
+```
+LED on, BOOT button released
+```
+
+The BOOT button is pulled up on the board, so it reads high while it is released; a script
+presses it with `press boot 150` and the browser's BOOT button drives GPIO 9 low. The RF switch
+is tracked and reported (`[emu] xiao-esp32c6: ... rf switch powered, antenna onboard ceramic`)
+but nothing is behind it: the radio is the C6's own 802.15.4 and WiFi MAC, which the emulator
+models on the chip, not on the board.
+
+In the browser the same firmware is a demo: `?wasm&fw=c6-xiao` boots the images under
+`web/wasm/fw/public/c6-xiao-*.bin` (the bootloader, the partition table and the app, built with
+ESP-IDF 5.5.4 for the C6) and the script `public/c6-xiao-script.txt` presses the BOOT button at
+2 s, so the console shows the button held down while the LED keeps blinking. The page draws the
+LED as a dot, orange while it is lit.
+
+The pin map is the Seeed one (D0–D10 and A0–A2 on GPIO 0, 1, 2, 21, 22, 23, 16, 17, 19, 20, 18;
+the back pads MTMS/MTDI/MTCK/MTDO on GPIO 4, 5, 6, 7; `EN` is the chip's reset, not a GPIO).
+Nothing is wired to those pins on this board, so they are left alone: no ADC, no I2C, no TWAI,
+no display.
 
 ## Not there yet
 

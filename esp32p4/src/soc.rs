@@ -114,8 +114,8 @@ impl<R: Revision> Soc for Esp32p4<R> {
     const ROM_DATA_TABLE: &'static [&'static str] = &["_data_table_start"];
     const ROM_DATA_TABLE_END: &'static [&'static str] = &["_data_table_end"];
     const ROM_DATA_TABLE_STRIDE: u32 = 12;
-    /// RV32IMAFC with the P4's EXT_ILL CSR and CLIC mode; Xesppie and the hardware loops decode
-    /// as illegal. `mhartid` is the core's index.
+    /// RV32IMAFC with the P4's EXT_ILL CSR, CLIC mode and the hardware loops (Xesploop);
+    /// Xesppie decodes as illegal. `mhartid` is the core's index.
     fn new_core(i: usize) -> Cpu {
         let mut c = if R::CLIC_STD { Cpu::new_esp32p4_rev3() } else { Cpu::new_esp32p4() };
         c.hartid = i as u32; c.pc = RESET_VECTOR; c
@@ -156,14 +156,20 @@ impl esp_soc::SocBus for SocBus {
     fn cycles(&self) -> u64 { self.cycles }
     fn next_deadline(&self) -> Option<u64> {
         let c = self.periph.cycles_until_timer();
-        if self.periph.sdmmc.timed { return self.timed_sd_deadline(c); }
-        match c { u32::MAX => None, c => Some(c.max(1) as u64) }
+        // Only while UART input is queued or an INT_ENA latency is pending (one flag test otherwise).
+        let uart = if self.uart_busy { self.uart_deadline() } else { None };
+        if self.periph.sdmmc.timed { return self.timed_sd_deadline(c).into_iter().chain(uart).min(); }
+        match c { u32::MAX => uart, c => Some((c.max(1) as u64).min(uart.unwrap_or(u64::MAX))) }
     }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
     fn refresh_irq(&mut self) -> bool { self.periph.refresh_lines(); true }
     fn misc(&mut self) -> &mut Misc { &mut self.periph.misc }
     fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> { SocBus::load_bytes(self, addr, data) }
     fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> { SocBus::write_flash(self, offset, data) }
+    fn read_flash(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        self.flash.get(offset..).and_then(|tail| tail.get(..len))
+    }
+    fn flash_len(&self) -> usize { self.flash.len() }
     /// Copy the RAM segments and map the flash-resident ones through the flash MMU, as the
     /// 2nd-stage bootloader would. The clocks and caches it would have set up are not.
     fn boot_app(&mut self, app_off: usize) -> Result<u32, String> {
@@ -188,6 +194,7 @@ impl esp_soc::SocBus for SocBus {
                 SocBus::load_bytes(self, s.load_addr, &data)?;
             }
         }
+        self.invalidate_code();   // the flash MMU entries
         Ok(img.entry)
     }
     /// Digital peripherals re-created; L2MEM, TCM, the LP domain, the efuses and the analog
@@ -204,6 +211,7 @@ impl esp_soc::SocBus for SocBus {
         p.efuse = old.efuse;
         p.misc.log_unknown = old.misc.log_unknown;
         p.usb.connected = old.usb.connected;
+        p.usb.rx_dropped = old.usb.rx_dropped;
         p.lp = old.lp;
         p.lp.sw_reset = false;
         p.lp.reset_cause = cause;
@@ -222,7 +230,7 @@ impl esp_soc::SocBus for SocBus {
         p.psram1.psram_mr = old.psram1.psram_mr;      // the PSRAM keeps its mode registers
         p.gpio.g.strap = old.gpio.g.strap;
         p.gpio.g.restore_external(&old.gpio.g);         // the board still drives its inputs
-        p.i2s1.pcm = std::mem::take(&mut old.i2s1.pcm); p.i2s1.frames_out = old.i2s1.frames_out;   // keep the captured audio continuous
+        p.i2s1.take_capture(&mut old.i2s1);   // keep the captured audio continuous
         // The card in the socket keeps its power and its state; IDF's init resets it with CMD0.
         p.sdmmc.devices = old.sdmmc.devices;
         p.sdmmc.stats = old.sdmmc.stats;
@@ -237,7 +245,9 @@ impl esp_soc::SocBus for SocBus {
         *self.mmu_psram = [0; MMU_ENTRIES];
         self.mmu_flash_index = 0;
         self.mmu_psram_index = 0;
+        self.invalidate_code();
         self.reservation = [None; 2];
+        self.board.guest_reset(self.cycles, cause);
         self.attach_board_devices();                     // the board's I2C devices, on the new controller
         for area in self.debug.iter() { esp_periph::Dispatch::debug(&mut self.periph, area, true); }
         self.periph.misc.log_all = self.debug.has("mmio");
@@ -257,18 +267,22 @@ impl esp_soc::SocBus for SocBus {
     fn uart_input(&mut self, n: usize, data: &[u8]) {
         let Some(u) = self.periph.uart.get_mut(n) else { return };
         let before = u.irq();
-        u.host_input(data);
+        u.host_input_queued(data);   // paced by the bus tick (`pace_uart_input`)
+        self.uart_busy = true;
         self.irq_dirty |= before != u.irq();
     }
+    fn uart_input_room(&self, n: usize) -> usize { self.periph.uart.get(n).map_or(0, |u| u.input_room()) }
+    fn pwm_output(&self, pin: u8) -> Option<(f64, u32)> { self.periph.ledc.output(&self.periph.gpio.g, pin).or_else(|| self.periph.mcpwm.iter().find_map(|pwm| pwm.output(&self.periph.gpio.g, pin))) }
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         self.irq_dirty |= self.periph.gpio.g.set_input(pin, level);
         if let Some(ev) = &mut self.gpio_events { ev.push((self.cycles, pin, level)); }
     }
     fn set_flash_size(&mut self, bytes: usize) {
         self.flash = vec![0xff; bytes];
+        self.invalidate_code();
         let cap = bytes.trailing_zeros() as u8; self.periph.spi1.jedec[2] = cap; self.periph.spi0.0.jedec[2] = cap;
     }
-    fn set_psram_size(&mut self, bytes: usize) -> Result<(), String> { self.psram = vec![0; bytes]; Ok(()) }
+    fn set_psram_size(&mut self, bytes: usize) -> Result<(), String> { self.resize_psram(bytes); Ok(()) }
     fn set_strap(&mut self, v: u32) { self.periph.gpio.g.strap = v; }
     fn set_reset_cause(&mut self, c: u32) { self.periph.lp.reset_cause = c; }
     fn set_debug(&mut self, f: &esp_soc::DebugFlags) {
@@ -282,6 +296,8 @@ impl esp_soc::SocBus for SocBus {
     fn board(&mut self) -> &mut dyn BoardModel { &mut *self.board }
     fn board_ref(&self) -> &dyn BoardModel { &*self.board }
     fn audio(&self) -> (&[i16], u32) { (&self.periph.i2s1.pcm, self.periph.i2s1.sample_rate) }
+    fn audio_frames(&self) -> u64 { self.periph.i2s1.frames_out }
+    fn keep_audio(&mut self) { self.periph.i2s1.keep_pcm = true; }
     /// `line` is the CPU interrupt line, CLIC ID - 16.
     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { self.periph.sources_of(core, line + CLIC_EXT_OFFSET) }
     /// The card goes in the reference board's socket, on slot 0's IO MUX pins; firmware reaches
@@ -307,6 +323,7 @@ impl esp_soc::SocBus for SocBus {
                              d.setups, d.packets_in, d.bytes_in, d.packets_out, d.bytes_out, d.naks, d.stalls, k.transfers, k.resets, k.toggle_errors, d.dma_faults, d.fifo_errors));
         }
         if self.periph.spi2.transfers > 0 { out.push(format!("[emu] spi2: {} transfers", self.periph.spi2.transfers)); }
+        out.extend(self.periph.usb.report());
         let b = self.board.report(); if !b.is_empty() { out.push(b); }
         out.join("\n")
     }

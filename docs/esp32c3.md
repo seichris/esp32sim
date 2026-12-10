@@ -110,7 +110,7 @@ Console-only, real time, from the same mask ROM and binaries. See [wasm.md](wasm
 | CPU | RV32IMC, machine mode, `mstatus`/`mtvec`/`mepc`/`mcause`/`mtval`, vectored traps, WFI |
 | Interrupts | the C3 interrupt matrix: 62 sources → 31 lines, per-line priority and threshold, level and edge, plus the four `FROM_CPU` software interrupts |
 | Memory | 400 KB SRAM (SRAM1 dual-mapped IRAM/DRAM), mask ROM, RTC slow RAM, 8 MB flash cache windows through a 128-entry MMU |
-| Peripherals | UART0/1, USB-Serial/JTAG, systimer, TIMG0/1, GPIO, RTC_CNTL with RTC watchdog reset stages, efuse, SPI0/1 flash controller, GDMA, GP-SPI2 master (MOSI only, data from GDMA, as esp-hal's `SpiDma::write_buffer` drives it), SHA/AES/RSA, cache controller, hardware RNG |
+| Peripherals | UART0/1, USB-Serial/JTAG, systimer, TIMG0/1, GPIO, RTC_CNTL with RTC watchdog reset stages and deep sleep (below), efuse, SPI0/1 flash controller, GDMA, GP-SPI2 master (CPU buffer or GDMA in both directions: MOSI from the OUT channel, as esp-hal's `SpiDma::write_buffer` drives it, MISO into the IN channel of trigger 0), SHA/AES/RSA, cache controller, hardware RNG |
 
 Peripheral models are **shared with the S3 through the `esp-periph` crate** wherever the IP is
 identical (which is most of it — same UART, same systimer, same timer groups, same USB-Serial/JTAG,
@@ -127,7 +127,7 @@ $OD -d examples/hello_world-c3/build/hello_world.elf > /tmp/app.dis
 RISCV_DIS_FILES=/tmp/rom.dis:/tmp/app.dis cargo test -p riscv-rv32 --release
 ```
 
-LEDC models low-speed timers, static duty latching and GPIO-matrix frequency/duty observation through `--pwm PIN`. Hardware fades and sampled PWM edges are not modelled.
+LEDC models low-speed timers, duty latching, hardware fades ending with DUTY_CHNG_END, and GPIO-matrix frequency/duty observation through `--pwm PIN`. Sampled PWM edges are not modelled.
 
 ## Wi-Fi station
 
@@ -149,13 +149,30 @@ for firmware hashes, commands and limits. No physical C3 Wi-Fi comparison was ru
 (`web/wasm/fw/public/c3-wifi-*`): scan, WPA2, DHCP and five pings, with the console, the WiFi
 counts and the interrupt count pinned.
 
+The guest can be the access point too: `--wifi-sta ssid=…,psk=…` puts a virtual station on the
+air that joins it, completes WPA2 and takes a lease from the guest's DHCP server
+(docs/wifi-plan.md). `wifi_softap_c3` runs `examples/wifi-softap` built for the C3
+(`web/wasm/fw/public/c3-*softap*`).
+
+**Deep sleep.** `esp_deep_sleep_start()` after `esp_sleep_enable_timer_wakeup()` works as on the S3:
+SLEEP_EN with DIG_PWC.DG_WRAP_PD_EN parks the core, and the RTC timer alarm wakes it with
+`rst:0x5 (DSLEEP)` and the timer in SLP_WAKEUP_CAUSE. RTC FAST memory and RTC_CNTL (the STORE
+registers, the RTC timer) survive the wake, as they survive any reset; the RTC watchdog's
+configuration is cleared by the reset, as on the S3. Before SLEEP_EN, IDF's
+`rtc_deep_sleep_start` waits for the RTC FAST memory CRC (SYSTEM_RTC_FASTMEM_CONFIG); it completes
+at once, with CRC-32/ISO-HDLC standing in for the undocumented hardware CRC, as on the classic
+chip. Light sleep and the other wake sources are not modelled.
+
 ## Not there yet
 
 - **Watchdogs.** The [timer-group watchdogs](../esp-periph/src/timg.rs) are register RAM and never fire. The [RTC watchdog](../esp-periph/src/rtc_cntl.rs) supports reset stages, feed and write protection at the C3 register offsets; its interrupt stage sets raw status but does not interrupt the CPU.
 - **`--boot app`** (skipping the ROM and bootloader). The C3 has one 128-entry MMU table shared by
   the data and instruction buses, and software keeps their page ranges disjoint; a direct app boot
   needs the bootloader's split, which is not modelled. The flag fails with that message.
-- **Bluetooth** is not modelled.
+- **Bluetooth radio.** `--ble` is the virtual VHCI controller (it needs the application ELF; its
+  enable takes BLE only, the one mode IDF's init takes here) and
+  `--ble full` an experimental register-level controller with one virtual central
+  ([cli.md](cli.md)); neither models the radio.
 - **No board yet.** The C3 target is a bare module (`NoBoard`): console only. `BoardModel` lives
   in `esp-soc` now, so a C3 board is an `impl BoardModel` plus its devices; nothing else changes.
 - (superseded) `BoardModel` is an S3 concept
@@ -164,9 +181,11 @@ counts and the interrupt count pinned.
   register with `--log-periph` the moment a firmware wants it.
 - **`Saved PC`** on a non-power-on reset: the ROM reads a PC the previous reset stashed in RTC
   memory, which the emulator does not write.
-- **Speed work** — the C3 bus does a plain address-range walk per access; it has none of the S3's
-  software TLB, block interpreter or JIT. It still runs ~200–300 Minsn/s (well above the C3's
-  160 MHz) because the workload is light, but a busy firmware would want the same treatment.
+- **Speed work** — the C3 runs the RV32 decoded blocks and their JIT ([EX265](experiments.md#ex265),
+  [EX269](experiments.md#ex269)): its bus keeps a code version per 256-byte page of SRAM (one for
+  both the IRAM and the DRAM view) and RTC memory, one for the ROM and one for the flash windows,
+  moved by CPU stores, GDMA, the WiFi and BLE models, SPI1 program/erase in mapped flash and MMU
+  writes. Each access is still a plain address-range walk; there is no software TLB.
 
 ## Gotchas found bringing it up
 
@@ -188,8 +207,8 @@ These cost real time; they are the reason the boot log looks the way it does.
   `_data_start` and `_data_end`. The ELF carries the RAM copies but not the ROM-side originals, so
   the copy overwrites them with zeroes; `load_rom` back-fills the ROM side first. Symptom without
   it: a store through a null `rom_spiflash_legacy_data` about 350 instructions in.
-- **The efuse wafer version lives in BLK1 bits 114 (minor low), 183 (minor high) and 184 (major)** —
-  a different layout from the S3's. Get it wrong and the bootloader stops with
+- **The efuse wafer version lives in BLK1 bits 114 (minor low), 183 (minor high) and 184 (major)**,
+  the same bits as on the S3. Get it wrong and the bootloader stops with
   `chip revision check failed. Required >= v0.3, found v0.0.` We report v0.4, which is what current
   C3 silicon reads back.
 - **`ets_delay_us` busy-waits on CSR 0x802**, Espressif's user-mode cycle counter, not on a timer.
