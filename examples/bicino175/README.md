@@ -123,6 +123,22 @@ locked builder from a clean checkout. No image has been flashed as part of this 
 Validation and retained negative results are in
 [`verification.md`](verification.md).
 
+## Clock
+
+The board's PCF85063A is modelled, and the runner starts it set, as a board
+that kept its battery does. `--rtc-epoch` on `run`, `start` and `restart`
+chooses the time:
+
+| Option | What the firmware finds |
+| --- | --- |
+| `--rtc-epoch now` (default) | the host's time at launch; it logs `PCF85063: restored system time from RTC: …` |
+| `--rtc-epoch SECONDS` | that Unix time (UTC), for a run that reads the same time every time |
+| `--rtc-epoch none` | a board without a battery: 2000-01-01 with the oscillator-stop flag set (`voltage-low flag set; RTC time invalid`) |
+
+From there the clock counts emulated time. The value used is `rtc_epoch` in
+`result.json` and the live `manifest.json` (`null` for `none`), so a run can be
+replayed with the same time.
+
 ## microSD card and maps
 
 The guest's storage is one of three explicit modes, recorded as `storage` in
@@ -355,10 +371,10 @@ describe the native boundary.
 - CST9217 accepts one scripted contact, with its real packet format and GPIO11
   interrupt. TCA9554 reset wiring, analog touch behavior and multi-touch are not
   modeled.
-- AXP2101, RTC and codec are initialization stubs. The AXP2101 PWR status
+- AXP2101 and codec are initialization stubs; the PCF85063A is modelled (see Clock). The AXP2101 PWR status
   acknowledgement is W1C so clearing IRQs cannot synthesize a button press;
   PWR input itself is not modeled. BOOT is the explicit pairing input. Battery `--%` is expected:
-  there is no battery measurement. GPS and IMU are absent.
+  there is no battery measurement. GPS is absent and the QMI8658 is at rest.
 - Virtual BLE and the synthetic ATT client run guest NimBLE/authentication,
   separately from the optional native peripheral helper. Neither a virtual
   advertisement nor a compiled helper proves an iPhone connection or RF fidelity.
