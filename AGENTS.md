@@ -1,3 +1,36 @@
+# This fork and upstream
+
+This repository is `seichris/esp32sim` (remote `origin`), a fork of
+`mikroverk/esp32sim` (remote `upstream`). Its `main` is the Bicino line: upstream
+main plus a thin Bicino layer. Start work from `origin/main`. The old
+`codex/bicino-175-prototype` branch is merged into it and retired.
+
+- The Bicino layer is only what is Bicino's own: `tools/bicino*`,
+  `examples/bicino175/`, `docs/evidence/bicino-development/`, these first two
+  sections, and `--board bicino-175`. That board is upstream's 1.75 as Bicino
+  mounts it: the view a quarter turn round, touches mapped into it, and the
+  AXP2101 IRQ status write-1-to-clear. Upstream's `waveshare-amoled175` stays
+  as upstream has it.
+- Anything generic goes upstream first: a device model, a board, a CLI flag, a
+  page fix. Use a topic branch off `upstream/main` and a pull request to
+  `mikroverk/esp32sim`, under the checks and rules further down. Keep Bicino
+  firmware, names, paths and logs out of it.
+- When Bicino needs an upstream pull request before it merges, merge its topic
+  branch into `main` through a fork pull request. Merge it as is (no squash, no
+  cherry-pick), so the later sync sees the same commits. After review adds
+  commits, merge the branch again. If upstream turns the change down or rewrites
+  it, revert it here.
+- Sync with upstream by merging `upstream/main` into a branch off `origin/main`
+  and opening a fork pull request. Never rebase or force-push `main`: other
+  branches, Codex's included, build on it. Before merging, run CI's checks, then
+  the Bicino runner on the same firmware before and after. Compare
+  `result.json`, the serial milestones and `screen.png`.
+- In a conflict, upstream's version wins for anything upstream now has. Port
+  only Bicino-only behaviour onto it, behind `bicino-175` or in `tools/`. Every
+  fork-only copy of generic code is a future conflict.
+- Firmware images, `.local/`, credentials and device data are never committed,
+  here or upstream. Evidence here is reviewed summaries under `docs/evidence/`.
+
 # Bicino prototype workflow
 
 - For Bicino boot/UI debugging, start with `examples/bicino175/README.md`.
@@ -14,8 +47,12 @@
 - This is an on-demand tool. Do not add emulator builds to the normal firmware
   dev loop or required CI without an explicit request. Never hide simulator
   substitutions or report a simulated screen as physical-device validation.
-- Keep firmware changes in `open-bike-computer`; emulator board support and
-  this capture runner belong in this fork. Do not flash devices from the runner.
+- The board's clock starts at the host's time (`--rtc-epoch now`, the
+  default). `SECONDS` gives a repeatable time and `none` a board without a
+  battery; `result.json` and the live `manifest.json` record which.
+- Keep firmware changes in `open-bike-computer`. Emulator support that is not
+  Bicino's own goes upstream, as above; the capture runner and `bicino-175`
+  belong in this fork. Do not flash devices from the runner.
 
 # Checks before a pull request
 

@@ -1,6 +1,7 @@
 # Agent entry point
 
-Read `AGENTS.md` for repository instructions.
+Read `AGENTS.md` for repository instructions. Its first section, "This fork and
+upstream", says which branch to start from and what goes upstream.
 
 For Bicino firmware boot/UI debugging, read `examples/bicino175/README.md`.
 Run `./tools/bicino.py run`, inspect `.local/bicino/latest/result.json`,
