@@ -369,8 +369,8 @@ def main():
             ws = resources.enter_context(contextlib.closing(WebSocket(state["port"])))
             if args.action == "input":
                 message = json.loads(args.message or "null")
-                if not isinstance(message, dict) or message.get("t") not in {"touch", "btn", "serial", "key", "ble"}:
-                    raise ValueError("Expected a touch, btn, serial, key or ble JSON message")
+                if not isinstance(message, dict) or message.get("t") not in {"touch", "btn", "power", "serial", "key", "ble"}:
+                    raise ValueError("Expected a touch, btn, power, serial, key or ble JSON message")
                 if message["t"] == "ble":
                     resources.enter_context(ble_peer_lock())
                 ws.send(message)

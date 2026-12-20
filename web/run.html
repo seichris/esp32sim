@@ -121,7 +121,7 @@
       <div class="row" id="lcdextras" style="display:none;margin-top:8px"><span class="boardbtn" id="lcdboot" data-pin="9">BOOT</span><span class="st">press to switch all-channel / single-channel scan</span><span class="led" id="lcdled" title="WS2812"></span><span class="st">WS2812</span></div>
       <div class="row" id="mosaicobuttons" style="display:none;margin-top:8px"><span class="boardbtn" data-pin="7">AI button (GPIO 7)</span><span class="boardbtn" data-pin="61">Boot key (GPIO 61)</span><span class="st">click = single press, hold = long press</span><span class="led" id="mosaicomotor" title="vibration motor (GPIO 8)"></span><span class="st">vibration motor</span></div>
       <div class="row" id="tdbuttons" style="display:none;margin-top:8px"><span class="boardbtn" data-pin="0">left (GPIO 0)</span><span class="boardbtn" data-pin="35">right (GPIO 35)</span><span class="st">the board's two buttons</span></div>
-      <div class="row" id="bicinobuttons" style="display:none;margin-top:8px"><span class="boardbtn" data-pin="0">BOOT (GPIO 0)</span><span class="st">Modeled button; confirm pairing only after comparing both codes</span></div>
+      <div class="row" id="bicinobuttons" style="display:none;margin-top:8px"><span class="st">BOOT below is the modeled pairing button; confirm pairing only after comparing both codes</span></div>
       <div class="row" id="tc001buttons" style="display:none;margin-top:8px"><span class="boardbtn" data-pin="26">left (GPIO 26)</span><span class="boardbtn" data-pin="27">select (GPIO 27)</span><span class="boardbtn" data-pin="14">right (GPIO 14)</span><span class="st">the clock's three buttons</span></div>
       <div class="row" id="amoled175buttons" style="display:none;margin-top:8px"><span class="boardbtn" data-pin="0">BOOT (GPIO 0)</span><span class="boardbtn" data-power="key">PWR</span><label class="st"><input type="checkbox" id="amoled175usb"> USB power</label><label class="st"><input type="checkbox" id="amoled175bat" checked> battery</label><label class="st"><input type="number" id="amoled175mv" value="3900" min="0" max="8191" style="width:5em"> mV</label><label class="st"><input type="number" id="amoled175pct" value="60" min="0" max="100" style="width:4em"> %</label></div>
       <div class="row" id="stopwatchbuttons" style="display:none;margin-top:8px"><span class="boardbtn" data-pin="2">A (GPIO 2)</span><span class="boardbtn" data-pin="1">B (GPIO 1)</span></div>
@@ -444,7 +444,7 @@ function handleMessage(data) {
     if (m.t === 'board' && m.name === 'bicino-175') { document.querySelector('h1').textContent = 'Bicino — Waveshare AMOLED 1.75 emulator'; $('#lcdstat').textContent = 'CO5300 466×466 mounted view · CST9217 touch · microSD per session manifest'; const lcd = $('#lcd'); lcd.width = lcd.height = 466; lcd.style.width = lcd.style.height = '466px'; $('#lcdpanel').style.display = ''; syncTitle(); }
     if (m.t === 'board') {
       $('#bicinobuttons').style.display = m.name === 'bicino-175' ? '' : 'none';
-      $('#amoled175buttons').style.display = m.name === 'waveshare-amoled175' ? '' : 'none';
+      $('#amoled175buttons').style.display = m.name === 'waveshare-amoled175' || m.name === 'bicino-175' ? '' : 'none';
       $('#stopwatchbuttons').style.display = m.name === 'stopwatch' ? '' : 'none';
       $('#lcd').classList.toggle('round', m.name === 'mosaico' || m.name === 'waveshare-amoled175' || m.name === 'bicino-175');   // round AMOLED panels
       if (m.name === 'stopwatch') {
