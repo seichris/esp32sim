@@ -95,8 +95,9 @@ Retained failures:
 The S3 bus is untimed and the card ideal; the selection is hand-written, not an
 app-installed durable map, so no transfer, manifest receipt or signature path
 runs. Wall times ran on a shared host under other sessions' load and are not
-performance results. The CPU controls for the S3 change are in
-[EX248](../../docs/experiments.md#ex248).
+performance results. The CPU controls for that S3 change were in the fork's
+`docs/evidence/s3-sdmmc-2026-10-29/`, removed once upstream's own S3 SD/MMC host
+(upstream #380) replaced the branch; the folder is in git history up to `fb475aba`.
 
 ## iPhone and physical-board follow-up
 
