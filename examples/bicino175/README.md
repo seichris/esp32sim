@@ -375,7 +375,8 @@ describe the native boundary.
   ([Power](../../docs/boards.md#power-on-the-amoled-175)): a battery at 3900 mV and 60 %
   unless a `power` script line changes it, USB power and the PWR key as host inputs. Its IRQ
   status clears on a write of 1, so clearing IRQs cannot synthesize a button press. Its battery
-  is a set value, not a measurement. The codec is an initialization stub; the PCF85063A is
+  is a set value, not a measurement: the status bar reads 60 %, and `BOOT_PMIC` reports
+  `battery=1`, discharging. The codec is an initialization stub; the PCF85063A is
   modelled (see Clock). BOOT is the explicit pairing input. GPS is absent and the QMI8658 is at
   rest.
 - Virtual BLE and the synthetic ATT client run guest NimBLE/authentication,
