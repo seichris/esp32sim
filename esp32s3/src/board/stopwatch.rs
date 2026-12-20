@@ -97,9 +97,10 @@ impl BoardModel for StopWatch {
             self.wiring.sync();
             let mut state = self.wiring.panel.lock().expect("StopWatch panel mutex poisoned");
             if state.active {
-                let before = state.panel.pixels_written;
+                // pixels, and the commands that turn the glass between frame memory and black
+                let before = (state.panel.pixels_written, state.panel.state_changes());
                 state.panel.transaction(tx);
-                if state.panel.pixels_written != before || tx.get(..4) == Some(&[0x02, 0, 0x01, 0]) {
+                if (state.panel.pixels_written, state.panel.state_changes()) != before || tx.get(..4) == Some(&[0x02, 0, 0x01, 0]) {
                     state.version += 1;
                 }
             }
@@ -119,10 +120,14 @@ impl BoardModel for StopWatch {
     }
     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> {
         let state = self.wiring.panel.lock().expect("StopWatch panel mutex poisoned");
-        Some((Self::WIDTH as u32, Self::HEIGHT as u32, state.panel.frame.clone(), state.version))
+        Some((Self::WIDTH as u32, Self::HEIGHT as u32, state.panel.visible(), state.version))
     }
     fn display_version(&self) -> u64 { self.wiring.panel.lock().expect("StopWatch panel mutex poisoned").version }
     fn display_frames(&self) -> u64 { self.wiring.panel.lock().expect("StopWatch panel mutex poisoned").panel.frames }
+    fn display_state(&self) -> Option<(bool, bool, u8)> {
+        let state = self.wiring.panel.lock().expect("StopWatch panel mutex poisoned");
+        Some((state.panel.display_on(), state.panel.sleeping(), state.panel.brightness()))
+    }
     fn input_levels(&self) -> Vec<(u8, bool)> {
         let state = self.wiring.panel.lock().expect("StopWatch panel mutex poisoned");
         vec![state.panel.tear_input().expect("StopWatch scan must be configured"),

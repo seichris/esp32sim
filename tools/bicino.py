@@ -34,7 +34,7 @@ STORAGE = {
 LIMITATIONS = [
     STORAGE["no-card-substitution"],
     "Virtual BLE controller; a real phone uses the optional macOS BLE bridge.",
-    "AXP2101, TCA9554 and codec initialization stubs; no power/reset fidelity. The PCF85063A counts emulated time from where --rtc-epoch starts it.",
+    "The AXP2101 is a register model with a set battery (3900 mV, 60 %), USB power and the PWR key as host inputs, not a measurement; the codec is an initialization stub; no reset fidelity. The PCF85063A counts emulated time from where --rtc-epoch starts it.",
     "No GPS; the QMI8658 IMU is at rest; scripted touch drives one contact. Screen is the mounted Bicino orientation.",
     "Timing is emulator wall time, not physical ESP32 performance or battery consumption.",
 ]

@@ -1,11 +1,12 @@
-//! Waveshare ESP32-S3-Touch-AMOLED-1.75: the CO5300 466x466 panel on QSPI, two CST9217 contacts, QMI8658 IMU
-//! and PCF85063A clock.
-use esp_soc::board::{BoardEdge, BoardModel, VirtualCycle};
+//! Waveshare ESP32-S3-Touch-AMOLED-1.75: the CO5300 466x466 panel on QSPI, two CST9217 contacts, QMI8658 IMU,
+//! PCF85063A clock and AXP2101 power management.
+use esp_soc::board::{BoardEdge, BoardModel, PowerInput, VirtualCycle};
+use esp_soc::devices::axp2101::{Axp2101, Axp2101Shared, Axp2101State, AXP2101_ADDRESS};
 use esp_soc::devices::co5300::Co5300;
 use esp_soc::devices::cst92xx::{Cst92xx, Cst92xxContacts, TouchState, CST9217, CST92XX_ADDRESS};
 use esp_soc::devices::pcf85063::{Pcf85063, Pcf85063Shared, Pcf85063State, PCF85063_ADDRESS};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // Pins from Waveshare's `examples/arduino/libraries/Mylibrary/pin_config.h`
 // (waveshareteam/ESP32-S3-Touch-AMOLED-1.75 at 54816190).
@@ -40,7 +41,14 @@ const RELEASE_PULSE_CYCLES: VirtualCycle = crate::periph::CPU_HZ / 1000;
 /// line falls again, and every 1 ms until the lift has been read: a driver that reads once per
 /// falling edge gets both. The QMI8658 is wired at 0x6B (`--imu-motion`).
 /// The PCF85063A at 0x51 powers on with the board (2000-01-01, OS set) and counts board time; its
-/// INT and CLKOUT pins are not wired. The PMIC, codecs (ES8311 at 0x18, ES7210 at 0x40) and expander
+/// INT and CLKOUT pins are not wired.
+///
+/// The AXP2101 at 0x34 has the battery, USB power and the PWR key as host inputs (`power_input`).
+/// The key and the chip's IRQ reach the SoC only through the TCA9554 (schematic
+/// `ESP32-S3-Touch-AMOLED-1.75-schematic.pdf`): the key pulls PWRON low and, inverted by T1, drives
+/// SYS_OUT on EXIO4 high while it is held; IRQ is EXIO5, low while an enabled interrupt is pending.
+/// The expander's own INT pin goes to no GPIO, so firmware polls either the expander or the
+/// AXP2101's status. Its other pins are register RAM; the codecs (ES8311 at 0x18, ES7210 at 0x40)
 /// are initialization stubs; the SD socket, the `-G` variant's LC76G GNSS and the panel's tear
 /// signal are not wired.
 pub struct WaveshareAmoled175 {
@@ -65,9 +73,13 @@ pub struct WaveshareAmoled175 {
     /// When the 1 ms of the lift's report is over: always later than the queued transitions.
     lift_report_end: Option<VirtualCycle>,
     edges: Vec<BoardEdge>,
+    /// The AXP2101: battery, USB power, the PWR key and the power-off request.
+    pub power: Axp2101Shared,
+    /// When the held PWR key becomes a long press: the chip's deadline, kept here so that
+    /// `next_deadline` takes no lock.
+    long_press_at: Option<VirtualCycle>,
     /// Fork only: Bicino's mounting (`bicino-175`), the panel a quarter turn from its RAM axes.
-    /// `display()` shows the mounted view upright and touches arrive in it; the PMIC stub clears
-    /// its IRQ status on a write of 1.
+    /// `display()` shows the mounted view upright and touches arrive in it.
     mounted: bool,
 }
 
@@ -92,6 +104,8 @@ impl WaveshareAmoled175 {
             pending_touch_final: None,
             lift_report_end: None,
             edges: Vec::new(),
+            power: Arc::new(Mutex::new(Axp2101State::new(crate::periph::CPU_HZ / 1000))),
+            long_press_at: None,
             mounted: false,
         }
     }
@@ -104,6 +118,14 @@ impl WaveshareAmoled175 {
     fn panel_point(&self, x: u16, y: u16) -> (u16, u16) {
         let max = Self::WIDTH as u16 - 1;
         if self.mounted { (max - y.min(max), x.min(max)) } else { (x, y) }
+    }
+
+    /// The TCA9554's pins as the board drives them: EXIO4 (SYS_OUT) high while the PWR key is
+    /// held, EXIO5 (AXP_IRQ) low while the AXP2101 has an enabled interrupt pending. The others
+    /// (EXIO3 RTC_INT, EXIO6 QMI_INT1 and the outputs) read high.
+    fn expander_pins(power: &Axp2101Shared) -> u8 {
+        let power = power.lock().unwrap_or_else(|e| e.into_inner());
+        0xcf | u8::from(power.key_down()) << 4 | u8::from(!power.irq_low()) << 5
     }
 
     /// Raw CST9217 coordinates of a touch at panel (x, y), clamped to the glass.
@@ -182,8 +204,8 @@ impl BoardModel for WaveshareAmoled175 {
         use crate::i2c::*;
         vec![
             (0, 0x18, Box::new(Reg8Device::new("es8311", &[(0xfd, 0x83), (0xfe, 0x11)]))),
-            (0, 0x20, Box::new(Tca9554::register_ram_stub())),
-            (0, 0x34, if self.mounted { Box::new(Axp2101InitStub::new()) } else { Box::new(Reg8Device::new("axp2101-pmic-initialization-stub", &[(0x03, 0x4a)])) }),
+            (0, 0x20, Box::new(Tca9554::register_ram_stub().with_pin_levels({ let power = self.power.clone(); move || Self::expander_pins(&power) }))),
+            (0, AXP2101_ADDRESS, Box::new(Axp2101::new(self.power.clone()))),
             (0, 0x40, Box::new(Reg8Device::new("es7210", &[(0x3d, 0x72), (0x3e, 0x10)]))),
             (0, PCF85063_ADDRESS, Box::new(Pcf85063::new(self.rtc.clone()))),
             (0, CST92XX_ADDRESS, Box::new(Cst92xx::new(CST9217, Self::WIDTH as u16, Self::HEIGHT as u16, self.touch_state.clone()).with_contact_reports(self.contact_reports.clone()))),
@@ -191,18 +213,21 @@ impl BoardModel for WaveshareAmoled175 {
         ]
     }
     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> {
+        let version = self.panel.pixels_written + self.panel.state_changes();
+        let frame = self.panel.visible();
         if self.mounted {
             // mounted (x, y) shows native (465 - y, x)
             let n = Self::WIDTH;
             let mut view = vec![0; n * n];
-            for y in 0..n { for x in 0..n { view[y * n + x] = self.panel.frame[x * n + n - 1 - y]; } }
-            return Some((n as u32, n as u32, view, self.panel.pixels_written));
+            for y in 0..n { for x in 0..n { view[y * n + x] = frame[x * n + n - 1 - y]; } }
+            return Some((n as u32, n as u32, view, version));
         }
-        Some((Self::WIDTH as u32, Self::HEIGHT as u32, self.panel.frame.clone(), self.panel.pixels_written))
+        Some((Self::WIDTH as u32, Self::HEIGHT as u32, frame, version))
     }
     fn gram(&self) -> Option<(Vec<u16>, usize, usize)> { Some((self.panel.frame.clone(), Self::WIDTH, Self::HEIGHT)) }
-    fn display_version(&self) -> u64 { self.panel.pixels_written }
+    fn display_version(&self) -> u64 { self.panel.pixels_written + self.panel.state_changes() }
     fn display_frames(&self) -> u64 { self.panel.frames }
+    fn display_state(&self) -> Option<(bool, bool, u8)> { Some((self.panel.display_on(), self.panel.sleeping(), self.panel.brightness())) }
     fn set_imu_motion(&mut self, mode: u32) -> bool { self.imu.mode.store(mode, Ordering::Relaxed); true }
     fn imu_motion(&self) -> u32 { self.imu.mode.load(Ordering::Relaxed) }
     fn set_rtc_epoch(&mut self, seconds: u64) -> bool { self.rtc.lock().expect("PCF85063A state mutex poisoned").set_epoch(seconds) }
@@ -212,9 +237,16 @@ impl BoardModel for WaveshareAmoled175 {
     fn touch(&mut self, x: u16, y: u16, down: bool) { self.queue_touch(self.cycle, 0, x, y, down); }
     fn touch_at(&mut self, cycle: VirtualCycle, x: u16, y: u16, down: bool) { self.queue_touch(cycle, 0, x, y, down); }
     fn touch_contact(&mut self, cycle: VirtualCycle, id: u8, x: u16, y: u16, down: bool) { self.queue_touch(cycle, id, x, y, down); }
-    fn next_deadline(&self) -> Option<VirtualCycle> { self.pending_touch_irq.map(|(cycle, _)| cycle).or(self.lift_report_end) }
+    fn next_deadline(&self) -> Option<VirtualCycle> {
+        let touch = self.pending_touch_irq.map(|(cycle, _)| cycle).or(self.lift_report_end);
+        match (touch, self.long_press_at) { (Some(touch), Some(key)) => Some(touch.min(key)), (touch, key) => touch.or(key) }
+    }
     fn advance_to(&mut self, cycle: VirtualCycle) {
         assert!(cycle >= self.cycle, "board time moved backwards from {} to {}", self.cycle, cycle);
+        if self.long_press_at.is_some_and(|at| at <= cycle) {
+            self.power.lock().unwrap_or_else(|e| e.into_inner()).advance_to(cycle);
+            self.long_press_at = None;
+        }
         loop {
             if let Some((deadline, level)) = self.pending_touch_irq.filter(|(deadline, _)| *deadline <= cycle) {
                 self.touch_irq_level = level;
@@ -246,35 +278,28 @@ impl BoardModel for WaveshareAmoled175 {
         }
     }
     fn report(&self) -> String {
-        format!("[amoled175] size={}x{} frames={} pixels={} touch_contact_reports={}", Self::WIDTH, Self::HEIGHT,
-            self.panel.frames, self.panel.pixels_written, self.contact_reports.load(Ordering::Relaxed))
+        // The panel's display state is a second line, so that the first stays what it was.
+        // The third is the AXP2101's: power off is reported, not acted on.
+        format!("[amoled175] size={}x{} frames={} pixels={} touch_contact_reports={}\n[amoled175] display_on={} sleeping={} brightness={}\n[amoled175] power_off_requested={}", Self::WIDTH, Self::HEIGHT,
+            self.panel.frames, self.panel.pixels_written, self.contact_reports.load(Ordering::Relaxed),
+            self.panel.display_on(), self.panel.sleeping(), self.panel.brightness(),
+            self.power.lock().unwrap_or_else(|e| e.into_inner()).power_off_requested)
     }
-}
-
-/// Fork only, for `bicino-175`: the AXP2101 initialization stub with the IRQ acknowledgement the
-/// Bicino firmware uses (seichris/open-bike-computer at 50aaf9b1,
-/// waveshare_board/axp2101{.cpp,_register_policy.hpp}): IRQ status 0x49 is write 1 to clear.
-/// Plain register RAM turns the clear into a phantom PWR press, which can falsely confirm
-/// pairing. No PWR events, battery or rails are modelled.
-struct Axp2101InitStub { ram: crate::i2c::Reg8Device, ptr: u8, first: bool }
-impl Axp2101InitStub {
-    fn new() -> Self { Self { ram: crate::i2c::Reg8Device::new("axp2101-pmic-initialization-stub", &[(0x03, 0x4a)]), ptr: 0, first: true } }
-}
-impl crate::i2c::I2cDevice for Axp2101InitStub {
-    fn start(&mut self, read: bool) -> bool { if !read { self.first = true; } self.ram.start(read) }
-    fn write(&mut self, byte: u8) -> bool {
-        let value = if !self.first && self.ptr == 0x49 { self.ram.regs[0x49] & !byte } else { byte };
-        let ok = self.ram.write(value);
-        if self.first { self.ptr = byte; self.first = false; } else { self.ptr = self.ptr.wrapping_add(1); }
-        ok
+    fn power_input(&mut self, cycle: VirtualCycle, input: PowerInput) -> bool {
+        let mut power = self.power.lock().unwrap_or_else(|e| e.into_inner());
+        match input {
+            PowerInput::Battery(battery) => power.set_battery(battery),
+            PowerInput::Usb(on) => power.set_usb(on),
+            PowerInput::Key(down) => power.key(cycle.max(self.cycle), down),
+        }
+        self.long_press_at = power.next_deadline();
+        true
     }
-    fn read(&mut self) -> u8 { self.ptr = self.ptr.wrapping_add(1); self.ram.read() }
 }
 
 #[cfg(test)]
 mod bicino_tests {
     use super::*;
-    use crate::i2c::I2cDevice;
 
     #[test]
     fn bicino_name_selects_the_mounted_board() {
@@ -284,21 +309,11 @@ mod bicino_tests {
     }
 
     #[test]
-    fn pmic_irq_acknowledgements_never_create_power_button_events() {
-        let mut device = Axp2101InitStub::new();
-        let write = |d: &mut Axp2101InitStub, reg, value| { d.start(false); d.write(reg); d.write(value); };
-        let read = |d: &mut Axp2101InitStub, reg| { d.start(false); d.write(reg); d.start(true); d.read() };
-        for _ in 0..3 { write(&mut device, 0x49, 0x0b); assert_eq!(read(&mut device, 0x49), 0); }
-        device.ram.regs[0x49] = 0x0b;
-        write(&mut device, 0x49, 8); assert_eq!(read(&mut device, 0x49), 3);
-        write(&mut device, 0x49, 3); assert_eq!(read(&mut device, 0x49), 0);
-        write(&mut device, 0x41, 0x0b); assert_eq!(read(&mut device, 0x41), 0x0b);
-        assert_eq!(read(&mut device, 3), 0x4a);
-    }
-
-    #[test]
     fn mounted_view_turns_all_four_corners_and_gram_stays_native() {
         let mut board = WaveshareAmoled175::bicino();
+        // Sleep Out and Display On: the glass shows frame memory, one turn of the counter.
+        board.spi_transfer(2, &[2, 0, 0x11, 0], 0);
+        board.spi_transfer(2, &[2, 0, 0x29, 0], 0);
         board.spi_transfer(2, &[2, 0, 0x2a, 0, 0, 6, 1, 0xd7], 0);
         board.spi_transfer(2, &[2, 0, 0x2b, 0, 0, 0, 1, 0xd1], 0);
         let mut pixels = vec![0; 466 * 466 * 2];
@@ -308,10 +323,16 @@ mod bicino_tests {
         board.spi_transfer(2, &[0x32, 0, 0x2c, 0], 0);
         board.spi_transfer(2, &pixels, 0);
         let (w, h, frame, count) = board.display().unwrap();
-        assert_eq!((w, h, count), (466, 466, 466 * 466));
+        assert_eq!((w, h, count), (466, 466, 466 * 466 + 1));
         assert_eq!([frame[0], frame[465], frame[466 * 465], frame[466 * 466 - 1]], [0x07e0, 0xffff, 0xf800, 0x001f]);
         let (raw, _, _) = board.gram().unwrap();
         assert_eq!([raw[0], raw[465], raw[466 * 465], raw[466 * 466 - 1]], [0xf800, 0x07e0, 0x001f, 0xffff]);
+        // Display Off: the mounted view goes black and the counter moves, as on the vendor board.
+        board.spi_transfer(2, &[2, 0, 0x28, 0], 0);
+        let (_, _, frame, count) = board.display().unwrap();
+        assert!(frame.iter().all(|&p| p == 0), "the mounted view is black after DISPOFF");
+        assert_eq!((count, board.display_version()), (466 * 466 + 2, 466 * 466 + 2));
+        assert_eq!(board.gram().unwrap().0[0], 0xf800, "frame memory is kept");
     }
 
     #[test]

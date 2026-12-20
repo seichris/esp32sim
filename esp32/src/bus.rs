@@ -74,6 +74,8 @@ pub struct SocBus {
     pub(crate) psram: Vec<u8>,
     /// Line re-derivations left before newly enabled UART interrupt bits reach the core (see `periph_write`).
     pub(crate) ena_hold: u8,
+    /// Unmapped `0x5000_2000..0x6000_0000` PIF reads since boot (first logged under `--log-periph` / `--debug mmio`).
+    pub(crate) pif_zero_reads: u64,
 }
 
 /// Re-derivations of the interrupt lines (`refresh_irq`) a newly enabled UART interrupt waits for. The first is the
@@ -115,6 +117,7 @@ impl SocBus {
             pins_active: false,
             ble: Default::default(),
             ena_hold: 0,
+            pif_zero_reads: 0,
             deep_sleep: false,
             psram: Vec::new(),
         }
@@ -146,9 +149,22 @@ impl SocBus {
     }
     // External RAM is disjoint from memory()'s ordinary windows. Dispatch only
     // after a miss, leaving the mapped-memory and peripheral paths unchanged.
+    // ESP-IDF v5.5.4 components/esp_hw_support/port/esp32/cpu_region_protect.c:10-22
+    // (v3.3–v3.3.6 components/soc/esp32/include/soc/cpu.h:74-83 `cpu_configure_region_protection`,
+    // v4.4.7 cpu_region_protect.c:21-38) marks only 0x0000_0000 and 0x8000_0000..=0xe000_0000
+    // illegal (WDTLB attr 0xf); the 512 MiB region 0x4000_0000..0x6000_0000 stays open for RTC_SLOW,
+    // and unmapped PIF data reads above RTC_SLOW (0x5000_2000..0x6000_0000, reached by ESP-AT's
+    // `FD_ISSET(-1, &readfds)` at sp + 0x1fff_fffc) return 0 rather than raising LoadProhibited.
     #[cold]
     fn load_miss<const N: usize>(&mut self, a: u32) -> Result<[u8; N], Fault> {
         if (crate::psram::LOW..crate::psram::HIGH).contains(&a) { return self.psram_load(a); }
+        if (0x5000_2000..=0x6000_0000 - N as u32).contains(&a) {
+            self.pif_zero_reads += 1;
+            if self.pif_zero_reads == 1 && (self.periph.misc.log_all || self.periph.misc.log_unknown) {
+                eprintln!("[periph] unmapped PIF read at {a:#010x} -> 0 (pc={:#010x}; further reads suppressed)", self.periph.misc.cur_pc);
+            }
+            return Ok([0; N]);
+        }
         self.last_fault = Some((a, false));
         Err(Fault::Unmapped)
     }
@@ -183,7 +199,7 @@ impl SocBus {
         let first = if addr & 255 < emu_core::bus::PREV_PAGE_BYTES { first.saturating_sub(1) } else { first };
         for version in &mut self.page_ver[first..=last] { *version = version.wrapping_add(1); }
     }
-    fn flash_written(&mut self, off: usize, len: usize) {
+    pub(crate) fn flash_written(&mut self, off: usize, len: usize) {
         if len == 0 { return; }
         for slot in 0..128 {
             let entry = self.mmu[0][slot];
@@ -610,12 +626,8 @@ impl SocBus {
         }
     }
     pub fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> {
-        let target = self
-            .flash
-            .get_mut(offset..)
-            .and_then(|d| d.get_mut(..data.len()))
-            .ok_or("flash image too large")?;
-        target.copy_from_slice(data);
+        // Bytes under the BLE trampoline go into its copy of the guest's code (`SocBus::write_flash`).
+        esp_soc::ble::write_around_patch(&mut self.ble.original_flash, &mut self.flash, offset, data)?;
         self.flash_written(offset, data.len());
         Ok(())
     }
@@ -915,6 +927,46 @@ mod tests {
         assert_eq!(esp_soc::SocBus::reboot(&mut b, [0; 6]), 12);
         assert_eq!(b.read32(0x3ff4_80b8), Ok(hint));
         assert_eq!(b.read32(0x3ff4_8034), Ok(12 | (12 << 6)));
+    }
+    fn slept_with_rtc_state(b: &mut SocBus, cause: u32) {
+        b.periph.rtc.0.ram.write(0xc8, 0x8006_0006); // STORE6, the reset hint (0xb8, see ClassicRtc::off)
+        b.write32(0x3ff4_804c, 0x1234_5678).unwrap(); // STORE0
+        b.write32(0x3ff4_8084, 1 << 31).unwrap(); // DIG_PWC.DG_WRAP_PD_EN
+        b.write32(0x3ff4_8018, 1 << 31 | 1 << 23).unwrap(); // STATE0.SLEEP_EN, TOUCH_SLP_TIMER_EN
+        b.rtc_slow[0] = 0x5a;
+        b.periph.rtc.0.slow_ticks = 123_456;
+        b.periph.rtc.0.reset_cause = cause;
+    }
+
+    #[test]
+    fn an_rtc_watchdog_reset_returns_rtc_cntl_to_power_on() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        let fresh: Vec<u32> = (0..0xd8).step_by(4).map(|off| b.read32(0x3ff4_8000 + off).unwrap()).collect();
+        slept_with_rtc_state(&mut b, esp_periph::RST_RTCWDT_RTC);
+        assert_eq!(esp_soc::SocBus::reboot(&mut b, [0; 6]), 16);
+        for (i, &v) in fresh.iter().enumerate() {
+            let off = i as u32 * 4;
+            let want = if off == 0x34 { 16 | 16 << 6 } else { v }; // RESET_STATE
+            assert_eq!(b.read32(0x3ff4_8000 + off).unwrap(), want, "RTC_CNTL +{off:#x}");
+        }
+        assert_eq!(b.read32(0x3ff4_8038).unwrap(), 12 << 11, "WAKEUP_ENA reset value");
+        assert_eq!(b.periph.rtc.0.slow_ticks, 0);
+        assert!(!b.periph.adc.touch_timer);
+        assert_eq!(b.rtc_slow[0], 0x5a, "RTC memory is kept");
+    }
+
+    #[test]
+    fn core_resets_keep_rtc_cntl() {
+        for cause in [esp_periph::RST_DEEPSLEEP, esp_periph::RST_RTCWDT_SYS] {
+            let mut b = SocBus::new(4 << 20, [0; 6]);
+            slept_with_rtc_state(&mut b, cause);
+            esp_soc::SocBus::reboot(&mut b, [0; 6]);
+            assert_eq!(b.read32(0x3ff4_80b8), Ok(0x8006_0006));
+            assert_eq!(b.read32(0x3ff4_804c), Ok(0x1234_5678));
+            assert_eq!(b.read32(0x3ff4_8084).unwrap() >> 31, 1);
+            assert_eq!(b.periph.rtc.0.slow_ticks, 123_456);
+            assert_eq!(b.rtc_slow[0], 0x5a);
+        }
     }
     #[test]
     fn reboot_reapplies_debug_areas() {
@@ -1258,5 +1310,40 @@ mod tests {
         assert_eq!(b.periph.cpu_lines(0), 0);
         b.write32(0x3ff0_00c4, 0).unwrap();
         assert!(b.periph.rmt.clock_enabled);
+    }
+
+    #[test]
+    fn unmapped_rtc_slow_pif_aperture_reads_zero_while_stores_fetches_and_edges_fault() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.write32(0x5000_1ffc, 0xa5a5_5a5a).unwrap();
+        for addr in [0x5000_2000, 0x5ffd_f32c, 0x5fff_fffc] {
+            b.last_fault = None;
+            assert_eq!(b.read8(addr), Ok(0));
+            assert_eq!(b.read16(addr), Ok(0));
+            assert_eq!(b.read32(addr), Ok(0));
+            assert_eq!(b.last_fault, None, "open-bus PIF read at {addr:#x} must not record a fault");
+            assert_eq!(b.write32(addr, 1), Err(Fault::Prohibited));
+            assert_eq!(b.fetch(addr), Err(Fault::Unmapped));
+        }
+        b.last_fault = None;
+        for edge in [0x5000_1ffe, 0x5fff_fffe, 0x0000_0000, 0x4fff_fffc, 0x8000_0000, 0xffff_fffc] {
+            assert_eq!(b.read32(edge), Err(Fault::Unmapped), "edge or protected {edge:#x}");
+        }
+        assert_eq!(b.read32(0x5000_1ffc), Ok(0xa5a5_5a5a));
+        assert_eq!(b.pif_zero_reads, 9);
+        esp_soc::SocBus::reboot(&mut b, [0; 6]);
+        assert_eq!(b.pif_zero_reads, 0, "reboot resets the per-boot zero-read counter");
+
+        // Exact ESP-AT v2.0.0.0 FD_ISSET(-1, &readfds) sequence on a DRAM stack frame:
+        // srli a3, a8, 5; addx4 a3, a3, a1; l32i.n a3, a3, 0; bbs a3, a8, +6; movi.n a2, 7; j .
+        let code = [0x80, 0x35, 0x41, 0x10, 0x33, 0xa0, 0x38, 0x03, 0x87, 0xd3, 0x02, 0x0c, 0x72, 0x06, 0xff, 0xff];
+        let mut m = crate::machine([0; 6], 4 << 20);
+        m.bus.load_bytes(IRAM_LOW, &code).unwrap();
+        m.cores[0].pc = IRAM_LOW;
+        m.cores[0].ps = 0;
+        m.cores[0].set_ar(1, 0x3ffd_f330);
+        m.cores[0].set_ar(8, u32::MAX);
+        assert!(matches!(m.run(20), esp_soc::Stop::MaxInsns));
+        assert_eq!((m.exceptions, m.cores[0].get_ar(3), m.cores[0].get_ar(2), m.bus.pif_zero_reads), (0, 0, 7, 1));
     }
 }
