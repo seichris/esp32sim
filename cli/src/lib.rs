@@ -1,5 +1,5 @@
-//! esp32sim — the command line, one front end for every chip (`--chip esp32|s3|c3|c6|p4|s31`; the `esp32sim-c3`,
-//! `esp32sim-c6`, `esp32sim-p4` and `esp32sim-s31` binaries are `--chip c3` / `--chip c6` / `--chip p4` / `--chip s31`). Parsing and everything a run does are chip-agnostic over
+//! esp32sim — the command line, one front end for every chip (`--chip esp32|s3|c3|c5|c6|p4|s31`; the `esp32sim-c3`,
+//! `esp32sim-c5`, `esp32sim-c6`, `esp32sim-p4` and `esp32sim-s31` binaries are `--chip c3` / `--chip c5` / `--chip c6` / `--chip p4` / `--chip s31`). Parsing and everything a run does are chip-agnostic over
 //! `Machine<S>`; the few flags a chip owns (board, WiFi, camera, PSRAM, register presets) live in
 //! its setup function.
 use esp_soc::observers::{BlockProfile, Breakpoints, BusLog, Coverage, IrqLatency, MmioHeat, PcHist, RegTrace, Trace, Vcd, Watch};
@@ -18,15 +18,15 @@ fn usage(chip: &str) -> ! { help(chip, 2) }
 
 /// `--help` prints this and exits 0; a usage error prints it and exits 2.
 fn help(chip: &str, code: i32) -> ! {
-    eprintln!("usage: esp32sim [--chip esp32|s3|c3|c6|p4|s31] --boot rom|app --bootloader B.bin --ptable P.bin --app A.bin [--elf X.elf]... [options]");
+    eprintln!("usage: esp32sim [--chip esp32|s3|c3|c5|c6|p4|s31] --boot rom|app --bootloader B.bin --ptable P.bin --app A.bin [--elf X.elf]... [options]");
     eprintln!("       esp32sim --flash-image flash.bin --boot rom [options]            (a whole flash dump instead of the three images)");
-    eprintln!("       default chip here: {}; esp32sim-c3/c6/p4/s31 are --chip c3 / c6 / p4 / s31", chip);
+    eprintln!("       default chip here: {}; esp32sim-c3/c5/c6/p4/s31 are --chip c3 / c5 / c6 / p4 / s31", chip);
     eprintln!();
     eprintln!("  --rom F               the chip's mask ROM ELF; default: $ESP32SIM_ROM_DIR, then ~/.espressif/tools/esp-rom-elfs/*/");
     eprintln!("                        (Espressif's, not in the tarball: tools/fetch-rom-elfs.sh DIR downloads all of them)");
-    eprintln!("  --board NAME          board model (S3: atech14, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-amoled175, bicino-175, waveshare-cam, stopwatch, none;");
-    eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, none; P4: waveshare-p4-lcd35, none; S31: mosaico, none;");
-    eprintln!("                        classic: ttgo-tdisplay, cyd, ulanzi-tc001, ai-thinker-cam, waveshare-ros-driver, esp32dev, none;");
+    eprintln!("  --board NAME          board model (S3: atech14, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-amoled175, bicino-175, waveshare-cam, stopwatch, cardputer-adv, none;");
+    eprintln!("                        C5: waveshare-c5-mini, none; C6: waveshare-c6-lcd147, xiao-esp32c6, none; P4: waveshare-p4-lcd35, none; S31: mosaico, none;");
+    eprintln!("                        classic: ttgo-tdisplay, cyd, ulanzi-tc001, ai-thinker-cam, waveshare-ros-driver, wroom32, esp32dev, none;");
     eprintln!("                        waveshare-ros-driver,sim=HOST:PORT links a physics simulation and implies --realtime;");
     eprintln!("                        classic, S3, C6: socket:PATH or tcp:HOST:PORT, a board in another process: docs/socket-board.md)");
     eprintln!("  --device SPEC         (S3) with --board custom, wire one device onto the bare module; repeatable.");
@@ -38,7 +38,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("                        SPI     SCLK:MOSI:CS:DC:st7735|ili9341|ili9486|ili9488  a bit-banged DCS panel");
     eprintln!("                        SPI     SCLK:MOSI:CS:RS:nt7534|st7565  a 128x64 monochrome panel");
     eprintln!("                        QSPI    HOST:WIDTH:HEIGHT:XOFF:co5300  a panel on a GP-SPI host");
-    eprintln!("  --flash-mb N, --psram-mb N   memory sizes (S3 default 8 / 2, C3, C6 and classic 4 / 0, P4 16 / 0, S31 2, mosaico 16 / 16)");
+    eprintln!("  --flash-mb N, --psram-mb N   memory sizes (S3 default 8 / 2, C3, C5, C6 and classic 4 / 0, P4 16 / 0, S31 2, mosaico 16 / 16)");
     eprintln!("  --max-seconds S       stop after S emulated seconds (always give one: the run returns)");
     eprintln!("  --console usb|uart0|both|none   which consoles to print (uart0 shows the ROM and bootloader)");
     eprintln!("  --imu-motion N        scripted sensor motion: 0 at rest, 1 the 30 s tilt/flip/shake script");
@@ -52,6 +52,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("                        with --wifi-sta, through it to the guest's access point)");
     eprintln!("  --net nat,forward=IP:PORT  forward TCP on a private IPv4 or loopback address to the guest");
     eprintln!("  --script F            host actions at emulated times (button presses, touches, serial input, stop)");
+    eprintln!("  --script-uart-crlf    append CRLF instead of LF to script uart0/uart1 commands");
     eprintln!("  --exit-on TEXT        end the run, status 0, once the console prints TEXT (status 1 if it never does)");
     eprintln!("  --timeout DUR         end the run after DUR of wall-clock time (5s, 500ms), status 124");
     eprintln!("  --inject DATA, --inject-on TEXT   DATA (\\n, \\r escapes) into UART0, at the start or once UART0 printed TEXT");
@@ -193,6 +194,8 @@ fn console_mask(name: &str) -> u32 {
     })
 }
 
+fn script_uart_eol(crlf: bool) -> &'static str { if crlf { "\r\n" } else { "\n" } }
+
 /// Everything the command line can say, chip-agnostic; `None` means "the chip's default".
 #[derive(Default)]
 pub struct Opts {
@@ -224,7 +227,7 @@ pub struct Opts {
     pub imu_motion: Option<u32>,
     /// `--rtc-epoch S`: the board's real-time clock starts set to S, Unix seconds (UTC) in 2000 through 2099
     pub rtc_epoch: Option<u64>,
-    pub max_insns: u64, pub max_seconds: Option<f64>, pub script: Option<String>, pub serial: Option<String>,
+    pub max_insns: u64, pub max_seconds: Option<f64>, pub script: Option<String>, pub script_uart_crlf: bool, pub serial: Option<String>,
     /// `--exit-on TEXT`, `--timeout DURATION` (wall clock), `--inject DATA` / `--inject-on TEXT` (paired by position)
     pub exit_on: Option<String>, pub timeout: Option<std::time::Duration>, pub injects: Vec<String>, pub inject_ons: Vec<String>,
     /// `--uart-tcp HOST:PORT`, `--uart1-tcp HOST:PORT`: UART0 / UART1 bytes over a TCP socket (esptool's `socket://`)
@@ -305,6 +308,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--max-insns" => o.max_insns = next().replace('_', "").parse().expect("max-insns"),
             "--max-seconds" => o.max_seconds = Some(next().parse().expect("seconds")),
             "--script" => o.script = Some(next()),
+            "--script-uart-crlf" => o.script_uart_crlf = true,
             "--serial" => o.serial = Some(next()),
             "--exit-on" => o.exit_on = Some(next()),
             "--timeout" => o.timeout = Some(duration(&next()).unwrap_or_else(|e| usage_error(&format!("--timeout: {e}")))),
@@ -369,6 +373,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
         }
         i += 1;
     }
+    if o.script_uart_crlf && o.script.is_none() { usage_error("--script-uart-crlf requires --script"); }
     if !o.hostfwd.is_empty() && o.wifi.is_empty() && o.wifi_sta.is_none() { usage_error("--hostfwd requires --wifi or --wifi-sta"); }
     if o.pcap.is_some() && o.wifi.is_empty() && o.wifi_sta.is_none() { usage_error("--pcap requires --wifi or --wifi-sta"); }
     if let Some(spec) = &o.wifi_sta {
@@ -445,11 +450,12 @@ pub fn run_cli(default_chip: &str) {
         "esp32" => { let m = setup_esp32(&o); run(m, &o) }
         "s3" | "esp32s3" => { let m = setup_s3(&o); run(m, &o) }
         "c3" | "esp32c3" => { let m = setup_c3(&o); run(m, &o) }
+        "c5" | "esp32c5" => { let m = setup_c5(&o); run(m, &o) }
         "c6" | "esp32c6" => { let m = setup_c6(&o); run(m, &o) }
         "p4" | "esp32p4" if p4_rev3(&o) => { let m = setup_p4::<esp32p4::RevGe3>(&o); run(m, &o) }
         "p4" | "esp32p4" => { let m = setup_p4::<esp32p4::RevLt3>(&o); run(m, &o) }
         "s31" | "esp32s31" => { let m = setup_s31(&o); run(m, &o) }
-        c => { eprintln!("--chip {}: esp32, s3, c3, c6, p4 or s31", c); std::process::exit(2) }
+        c => { eprintln!("--chip {}: esp32, s3, c3, c5, c6, p4 or s31", c); std::process::exit(2) }
     }
 }
 
@@ -634,7 +640,7 @@ fn setup_s3(o: &Opts) -> esp32s3::Machine {
         if !o.devices.is_empty() { usage_error("--device requires --board custom"); }
         m.bus.board = match socket_board::Endpoint::parse(&o.board) {
             Some(endpoint) => socket_board::<esp32s3::S3>(endpoint),
-            None => esp32s3::board::make_board(&o.board).unwrap_or_else(|| { eprintln!("unknown board '{}' (atech14, waveshare-cam, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-amoled175, stopwatch, none, custom, socket:PATH, tcp:HOST:PORT)", o.board); std::process::exit(2) }),
+            None => esp32s3::board::make_board(&o.board).unwrap_or_else(|| { eprintln!("unknown board '{}' (atech14, waveshare-cam, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-amoled175, stopwatch, cardputer-adv, none, custom, socket:PATH, tcp:HOST:PORT)", o.board); std::process::exit(2) }),
         };
     }
     if o.measured_te {
@@ -654,7 +660,11 @@ fn setup_s3(o: &Opts) -> esp32s3::Machine {
     m.bus.periph.lcd_cam.frame_cycles = (esp32s3::periph::CPU_HZ as f64 / o.cam_fps) as u64;
     let stopwatch = m.bus.board.name() == "stopwatch";
     let flash_mb = o.flash_mb.unwrap_or(if stopwatch { 16 } else { 8 });
-    let psram_mb = o.psram_mb.unwrap_or(if stopwatch { 8 } else { 2 });
+    let psram_mb = o.psram_mb.unwrap_or(match m.bus.board.name() {
+        "stopwatch" => 8,
+        "cardputer-adv" => 0,
+        _ => 2,
+    });
     if flash_mb != 8 { m.bus.set_flash_size(flash_mb << 20); }
     if psram_mb != 2 { m.bus.set_psram_size(psram_mb << 20).unwrap(); }
     if o.flash_octal { m.bus.set_flash_octal(true); }
@@ -835,6 +845,14 @@ fn socket_board<S: Soc>(endpoint: Result<socket_board::Endpoint, String>) -> esp
     Box::new(b.exit_on_failure())
 }
 
+fn validate_esp32_psram(board_name: &str, mb: usize) -> Result<usize, &'static str> {
+    if matches!(board_name, "wroom32" | "esp32-wroom-32") && mb != 0 {
+        return Err("--psram-mb: ESP32-WROOM-32 has no PSRAM (only 0 MiB is supported on wroom32)");
+    }
+    if !matches!(mb, 0 | 4) { return Err("--psram-mb: classic ESP32 supports only 0 or 4 MiB"); }
+    Ok(mb << 20)
+}
+
 fn setup_esp32(o: &Opts) -> esp32::Machine {
     let mut m = esp32::machine(o.mac.unwrap_or([0x24, 0x6f, 0x28, 0x00, 0x11, 0x22]), o.flash_mb.unwrap_or(4) << 20);
     m.bus.set_flash_size(o.flash_mb.unwrap_or(4) << 20);
@@ -842,16 +860,16 @@ fn setup_esp32(o: &Opts) -> esp32::Machine {
     for (flag, on) in [("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the classic ESP32", flag); std::process::exit(2); }
     }
-    if o.psram_mb.is_some_and(|mb| !matches!(mb, 0 | 4)) { usage_error("--psram-mb: classic ESP32 supports only 0 or 4 MiB"); }
-    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
     let board = if o.board == "atech14" { "none" } else { &o.board };
+    let psram_bytes = o.psram_mb.map(|mb| validate_esp32_psram(board, mb).unwrap_or_else(|e| usage_error(e)));
+    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
     m.bus.board = match socket_board::Endpoint::parse(board) {
         Some(endpoint) => socket_board::<esp32::Esp32>(endpoint),
         None => {
             let sim = esp32::board::sim_addr(board).unwrap_or_else(|e| usage_error(&format!("--board {board}: {e}")));
             // a physics simulation integrates its own clock: hold the run to 1x, as --uart-tcp does
             if sim.is_some() { m.rt.enabled = true; }
-            esp32::board::make_board(board).unwrap_or_else(|| usage_error(&format!("unknown classic ESP32 board '{board}' (none, bare, esp32dev, ttgo-tdisplay, cyd, ai-thinker-cam, ulanzi-tc001, waveshare-ros-driver, socket:PATH, tcp:HOST:PORT)")))
+            esp32::board::make_board(board).unwrap_or_else(|| usage_error(&format!("unknown classic ESP32 board '{board}' (none, bare, esp32dev, wroom32, ttgo-tdisplay, cyd, ai-thinker-cam, ulanzi-tc001, waveshare-ros-driver, socket:PATH, tcp:HOST:PORT)")))
         }
     };
     m.bus.attach_board_devices();
@@ -860,7 +878,7 @@ fn setup_esp32(o: &Opts) -> esp32::Machine {
     if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
     attach_wifi_station(&mut m.bus, o, net_log);
     attach_nearby_networks(&mut m.bus.periph.wifi.link, o);
-    if let Some(mb) = o.psram_mb { m.bus.set_psram_size(mb << 20).unwrap_or_else(|e| usage_error(&e)); }
+    if let Some(bytes) = psram_bytes { m.bus.set_psram_size(bytes).unwrap_or_else(|e| usage_error(&e)); }
     m
 }
 
@@ -882,6 +900,21 @@ fn setup_c6(o: &Opts) -> esp32c6::Machine {
     if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
     attach_wifi_station(&mut m.bus, o, net_log);
     attach_nearby_networks(&mut m.bus.periph.wifi_mac.link, o);
+    m
+}
+
+/// The ESP32-C5, a bare module: the C5HF4's 4 MB of in-package flash unless told otherwise.
+fn setup_c5(o: &Opts) -> esp32c5::Machine {
+    let flash = o.flash_mb.unwrap_or(4) << 20;
+    let mut m = esp32c5::machine(o.mac.unwrap_or([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]), flash);
+    m.bus.set_flash_size(flash);   // the JEDEC capacity follows the size
+    for (flag, on) in [("--wifi", !o.wifi.is_empty()), ("--wifi-sta", o.wifi_sta.is_some()), ("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--psram-mb", o.psram_mb.is_some()), ("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
+        if on { eprintln!("{} is not available on the C5", flag); std::process::exit(2); }
+    }
+    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
+    let name = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
+    m.bus.board = esp32c5::board::make_board(name).unwrap_or_else(|| usage_error(&format!("--board {name}: none or waveshare-c5-mini on the C5")));
+    m.bus.attach_board_devices();
     m
 }
 
@@ -945,6 +978,7 @@ fn setup_s31(o: &Opts) -> esp32s31::Machine {
     let net_log = m.bus.debug.has("net");
     if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
     attach_wifi_station(&mut m.bus, o, net_log);
+    attach_nearby_networks(&mut m.bus.inner.wifi_mac.link, o);
     for (flag, on) in [
         ("--board", o.board != "atech14" && o.board != "none" && o.board != "mosaico"),
         ("--cam-image", o.cam_image.is_some()),
@@ -969,7 +1003,7 @@ fn setup_s31(o: &Opts) -> esp32s31::Machine {
 fn set_imu_motion(board: &mut dyn esp_soc::BoardModel, o: &Opts) {
     let Some(mode) = o.imu_motion else { return };
     if mode > 1 { usage_error("--imu-motion: modes are 0 (at rest) and 1 (the 30 s handling script)"); }
-    if !board.set_imu_motion(mode) { usage_error(&format!("--imu-motion: board '{}' has no sensor model (waveshare-amoled18-v2, waveshare-amoled175 and custom on the S3, mosaico on the S31)", board.name())); }
+    if !board.set_imu_motion(mode) { usage_error(&format!("--imu-motion: board '{}' has no sensor model (cardputer-adv, waveshare-amoled18-v2, waveshare-amoled175 and custom on the S3, mosaico on the S31)", board.name())); }
 }
 
 /// 2000-01-01T00:00:00Z and 2099-12-31T23:59:59Z: the calendar the modelled RTCs hold.
@@ -1170,6 +1204,12 @@ fn attach_net_tap<S: Soc>(m: &mut Machine<S>, o: &Opts) {
     m.net_tap = Some(tap);
 }
 
+fn load_action_script<S: Soc>(m: &mut Machine<S>, o: &Opts) -> Result<(), String> {
+    let Some(path) = &o.script else { return Ok(()) };
+    let text = std::fs::read_to_string(path).map_err(|e| format!("script: {e}"))?;
+    m.load_script_with_uart_eol(&text, script_uart_eol(o.script_uart_crlf)).map_err(|e| format!("script: {e}"))
+}
+
 fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
     let rom_boot = S::ROM_BOOT_DEFAULT;
     let boot = o.boot.clone().unwrap_or_else(|| if rom_boot { "rom".into() } else { "app".into() });
@@ -1240,7 +1280,7 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
         }
         m.bus.ble_nearby(list).unwrap_or_else(|e| usage_error(&format!("--ble-nearby: {e}")));
     }
-    if let Some(p) = &o.script { m.load_script(&std::fs::read_to_string(p).unwrap_or_else(|e| usage_error(&format!("script: {e}")))).unwrap_or_else(|e| usage_error(&format!("script: {e}"))); }
+    load_action_script(m, o).unwrap_or_else(|e| usage_error(&e));
     if let Some(s) = &o.serial { m.bus.serial_input(s.as_bytes()); }
     if !o.injects.is_empty() { m.add_injections(&inject_plan(o)); }
     m.host.exit_on = o.exit_on.clone().map(String::into_bytes);

@@ -371,10 +371,14 @@ describe the native boundary.
 - CST9217 accepts one scripted contact, with its real packet format and GPIO11
   interrupt. TCA9554 reset wiring, analog touch behavior and multi-touch are not
   modeled.
-- AXP2101 and codec are initialization stubs; the PCF85063A is modelled (see Clock). The AXP2101 PWR status
-  acknowledgement is W1C so clearing IRQs cannot synthesize a button press;
-  PWR input itself is not modeled. BOOT is the explicit pairing input. Battery `--%` is expected:
-  there is no battery measurement. GPS is absent and the QMI8658 is at rest.
+- The AXP2101 is upstream's register model
+  ([Power](../../docs/boards.md#power-on-the-amoled-175)): a battery at 3900 mV and 60 %
+  unless a `power` script line changes it, USB power and the PWR key as host inputs. Its IRQ
+  status clears on a write of 1, so clearing IRQs cannot synthesize a button press. Its battery
+  is a set value, not a measurement: the status bar reads 60 %, and `BOOT_PMIC` reports
+  `battery=1`, discharging. The codec is an initialization stub; the PCF85063A is
+  modelled (see Clock). BOOT is the explicit pairing input. GPS is absent and the QMI8658 is at
+  rest.
 - Virtual BLE and the synthetic ATT client run guest NimBLE/authentication,
   separately from the optional native peripheral helper. Neither a virtual
   advertisement nor a compiled helper proves an iPhone connection or RF fidelity.

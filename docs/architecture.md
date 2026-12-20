@@ -54,16 +54,17 @@ esp-periph/   the peripheral IP Espressif chips share, one file each (UART, USB-
               implement, and `device_set!`: the one table per chip that generates dispatch,
               interrupt sources, clock ticks and timer deadlines
 emu-core/     what every core shares: the Bus contract (with the TLB/page-version hooks a JIT
-              needs), the Core trait a machine drives, Trap, ClockTree, and the AArch64 encoder
-              (jit_a64.rs)
+              needs), the Core trait a machine drives, Trap, ClockTree, and the AArch64 and
+              x86-64 encoders (jit_a64.rs, jit_x64.rs)
 xtensa-lx7/   the core
   decode.rs   instruction decoder (24/16-bit base ISA, FPU, MAC16, booleans) -> Insn
   pie.rs      PIE SIMD (ee.*) decode/format/execute; pie_table.rs is generated from the TRM
   exec.rs     interpreter: windowed registers, loops, XEA2 exceptions/interrupts, CP enable
   block.rs    basic-block cache and block interpreter (the normal execution path)
   core.rs     the `emu_core::Core` implementation the machine drives
-  jit/        code generation for blocks: mod.rs the AArch64 compiler + helpers (encoder in
-              emu-core), wasm*.rs the WebAssembly backend of the browser build
+  jit/        code generation for blocks: mod.rs the AArch64 compiler, x64.rs the x86-64 one,
+              host.rs the code cache and helpers both share (encoders in emu-core), wasm*.rs
+              the WebAssembly backend of the browser build
   state.rs    Cpu: registers, special registers, user registers (ACCX/QACC/…), interrupt levels
   disasm.rs   objdump-compatible formatter (used by the differential decoder test)
 web/          index.html: the landing page; run.html: board drawing, console, WebAudio, camera panel (no build step)
@@ -125,15 +126,18 @@ tools/        PIE table generator (TRM-derived), bench.py (interleaved A/B bench
   validated by the write-versions of the pages they were decoded from (256-byte pages, see
   decisions.md). `step()` — one instruction per call, with a 16K-entry decode cache — remains
   for tracing, profiling, breakpoints and watchpoints.
-- **JIT** (`jit/`, AArch64 on macOS/Linux): every block is also compiled to native code with the
+- **JIT** (`jit/`, AArch64 and x86-64 on macOS/Linux; `x64.rs` mirrors the AArch64 emitter and
+  `host.rs` holds what both share): every block is also compiled to native code (on x86-64 at
+  its 32nd entry, `XTENSA_JIT_HOT`; as it is decoded on AArch64) with the
   same exit rules, so the interpreter is the oracle (`--no-jit` must give identical output).
   ALU, shifts, moves, compares, all branches, and loads/stores through an inline probe of the
   bus's TLB (`Bus::fast_mem`) are native; misses and peripheral addresses call bus helpers; everything else (calls, returns, `entry`, special registers, FPU, PIE, MAC16) calls
   back into `exec_insn` for that one instruction and continues natively. Guest registers are
   addressed as `ar[(windowbase*4 + n) & 63]` from the window base cached at block entry;
-  the window-overflow pre-check is emitted once per frame count per block. The encoder,
-  `emu-core/src/jit_a64.rs`, covers about 100 instructions and is checked against a fixture clang
-  assembled; code lives in a `MAP_JIT` region. The browser build has a second backend
+  the window-overflow pre-check is emitted once per frame count per block. The encoders,
+  `emu-core/src/jit_a64.rs` (about 100 instructions) and `emu-core/src/jit_x64.rs` (244 encodings
+  in its fixture), are checked against fixtures clang assembled; code lives in a `MAP_JIT`
+  region on macOS and an RWX mapping on Linux (x86-64 needs no instruction-cache maintenance). The browser build has a second backend
   (`jit/wasm*.rs`): hot blocks become WebAssembly functions in the module's function table, with
   the same exit rules and the interpreter's instruction-count timing.
 - **Traps**: `Exception(cause)`, `Interrupt(n)`, `Unimplemented(pc, raw)`, `Simcall`. The
@@ -194,8 +198,13 @@ trap timing and next pc. The model may refuse any event it cannot price.
 
 Without a cost model, `Machine::run` interleaves the cores in quanta of 256 instructions in the browser (wasm32) build and 64 natively ([EX047](experiments.md#ex047)); on the S3, `esp32sim_set_quantum` selects 64–4096 in multiples of 64. A core sitting in `waiti`
 with nothing pending costs nothing. When both cores are idle, each advance is at most
-512 cycles and is shortened to the earliest enabled-core wakeup, bus deadline, script event,
-cycle limit or remaining instruction allowance. The S3 bus deadline also bounds idle steps to
+`IDLE_CHUNK` cycles (512 on the S3 and classic ESP32, 64 on the others) and is shortened to the
+earliest enabled-core wakeup, bus deadline, script event, cycle limit or remaining instruction
+allowance. A bus may lift the chunk while its deadline covers every device that keeps time
+(`SocBus::idle_skip_limit`): the classic ESP32 does, unless I2S DMA, MCPWM, the Wi-Fi MAC with
+an access point, station, network or relay attached, the RTC watchdog or deep sleep runs, and
+nothing watches the rounds in between (observers, real-time pacing, the web UI, so never in the
+browser build); time then goes to the deadline in one step ([EX274](experiments.md#ex274)). The S3 bus deadline also bounds idle steps to
 its pending device-time flush. On the S3, device models see time lazily: cycles accumulate in the bus and are delivered in one
 batch when a timer alarm is due, when a peripheral register is accessed (so registers always
 read exact time), or after 256 cycles at most. The classic ESP32, C3, C6 and P4 deliver device

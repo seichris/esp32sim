@@ -5,7 +5,7 @@
 //! Adapter completion behavior is inferred;
 //! no hardware timing validation is claimed.
 pub use crate::crypto::{ClassicAes, ClassicRsa, ClassicSha};
-use crate::{timers::ClassicTimer, rmt::ClassicRmt, spi::ClassicGpSpi, ledc::ClassicLedc};
+use crate::{timers::{ClassicFrc, ClassicTimer}, rmt::ClassicRmt, spi::ClassicGpSpi, ledc::ClassicLedc};
 use crate::adc::ClassicAdc;
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{
@@ -51,7 +51,9 @@ const SRC_UART0: usize = 34;
 const SRC_UART1: usize = 35;
 const SRC_UART2: usize = 36;
 const SRC_RTC_CORE: usize = 46;
-// IDF v5.5.4 interrupts.h:75,79: edge sources 58/62; source 57 is ETS_TIMER2.
+// IDF v5.5.4 interrupts.h:73-75,79 (v3.3 soc.h:383-384): FRC1/2 sources 56/57, edge sources 58/62.
+const SRC_TIMER1: usize = 56;
+const SRC_TIMER2: usize = 57;
 const SRC_TG0_T0_EDGE: usize = 58;
 const SRC_TG1_T0_EDGE: usize = 62;
 
@@ -767,6 +769,9 @@ impl Device for ClassicRtc {
         Device::clock(&self.0)
     }
     fn tick(&mut self, ticks: u64) {
+        // WDTCONFIG0.WDT_PAUSE_IN_SLP (bit 7; IDF v5.5.5 soc/esp32/register/soc/rtc_cntl_reg.h:1694, v4.4.8
+        // soc/esp32/include/soc/rtc_cntl_reg.h:1711) holds the RTC watchdog in deep sleep (EX276).
+        if self.0.deep_sleep && self.0.ram.read(0x8c) & (1 << 7) != 0 { self.0.slow_ticks += ticks; return; }
         Device::tick(&mut self.0, ticks);
     }
 }
@@ -871,6 +876,8 @@ pub struct Peripherals {
     pub spi_exec: bool,
     /// Either MCPWM group has its clock (DPORT PERIP_CLK_EN), so `tick` looks at them.
     mcpwm_on: bool,
+    /// Either legacy FRC timer is enabled (`FRC_ENABLE`), so `tick` and `cycles_until_timer` look at `frc`.
+    frc_on: bool,
     clock: ClockTree<1>,
     // Sixth-tick APB phase survives changes of the selected clock source.
     apb_phase: u64,
@@ -882,6 +889,7 @@ pub struct Peripherals {
     pub fe: crate::wifi::FrontEnd,
     pub adc: ClassicAdc,
     pub i2s: [crate::i2s::ClassicI2s; 2],
+    pub frc: ClassicFrc,
 }
 
 device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::RtcSlow, 1600)];
@@ -896,6 +904,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::RtcSlow, 1600)]
     0x4f "I2S0" (i2s[0]) => [32];
     0x6d "I2S1" (i2s[1]) => [33];
     0x46 "FE" (fe) => [];
+    0x47 "FRC_TIMER" optional (frc) => [SRC_TIMER1, SRC_TIMER2];
     0x4e "I2C_MST" (analog) => [];
     0x73 "WIFI_MAC" (wifi) => [SRC_WIFI_MAC];
     0x74 "WIFI_MAC" alias (wifi) delta 0x1000 => [];
@@ -971,7 +980,7 @@ impl Peripherals {
             timg: [ClassicTimer::new(0), ClassicTimer::new(1)],
             i2c: [esp_periph::i2c::I2c::new_classic(), esp_periph::i2c::I2c::new_classic()],
             misc: Misc::new(),
-            spi_exec: false, mcpwm_on: false,
+            spi_exec: false, mcpwm_on: false, frc_on: false,
             clock: Self::new_clock(),
             apb_phase: 0,
             aes: ClassicAes::new(),
@@ -982,6 +991,7 @@ impl Peripherals {
             fe: crate::wifi::FrontEnd::default(),
             adc: ClassicAdc::new(),
             i2s: [crate::i2s::ClassicI2s::for_port(0), crate::i2s::ClassicI2s::for_port(1)],
+            frc: ClassicFrc::new(),
         };
         for uart in &mut p.uart { uart.write(0x20, 1 << 27); }
         p.sync_crypto();
@@ -1012,6 +1022,7 @@ impl Peripherals {
             0x43 => "SPI0",
             0x44 => "GPIO",
             0x46 => "FE",
+            0x47 => "FRC_TIMER",
             0x4e => "I2C_MST",
             0x73..=0x75 => "WIFI_MAC",
             0x48 => "RTCCNTL",
@@ -1135,6 +1146,7 @@ impl Peripherals {
                 && self.dport.ram.read(0xd0) & (1 << 2) == 0;
         }
         if matches!(addr >> 12, 0x3ff00 | 0x3ff56) { self.sync_rmt_outputs(); }
+        if addr >> 12 == 0x3ff47 { self.frc_on = self.frc.enabled(); }
     }
     /// GPIO input edges reach the pulse counter; its interrupt is cached like any optional device's.
     #[cold]
@@ -1159,6 +1171,7 @@ impl Peripherals {
             timer.tick(ticks);
             irq_changed |= before != timer.irq_sources();
         }
+        if self.frc_on && self.frc.tick_apb(ticks) { self.refresh_optional(0x47); irq_changed = true; }
         // Pace queued host bytes. Only when some UART has any (off the hot path); cpu_scale_half() is half reference
         // ticks per CPU clock (12/6/3/2 = 40/80/160/240 MHz), so this is the current CPU clock.
         if self.uart.iter().any(|u| u.has_queued()) {
@@ -1237,6 +1250,19 @@ impl Peripherals {
         let hz = self.uart_pace_hz();
         self.uart.iter().filter_map(|u| u.input_deadline(hz)).min()
     }
+    /// Whether a device advances with time without a deadline in `cycles_until_timer` (EX274): I2S
+    /// DMA, MCPWM, the Wi-Fi MAC with something on the air side (an image that starts Wi-Fi with no
+    /// network or station attached has nothing to receive), or the RTC watchdog (RTC_CNTL_WDTCONFIG0_REG
+    /// 0x8c, WDT_EN bit 31: IDF v5.5.5 soc/esp32/register/soc/rtc_cntl_reg.h:1615-1618, the same in
+    /// v4.4.8 soc/esp32/include/soc/rtc_cntl_reg.h:1632-1635). An app disables it at start unless
+    /// CONFIG_BOOTLOADER_WDT_DISABLE_IN_USER_CODE (IDF v5.5.5 esp_system/startup_funcs.c:180-189,
+    /// v4.4.8 esp_system/startup.c:456-461), which Arduino-ESP32 2.0.17 and 3.3.4 leave unset. The
+    /// classic I2C finishes a transaction at TRANS_START, so it has nothing pending.
+    pub(crate) fn untimed_activity(&self) -> bool {
+        self.mcpwm_on || (self.wifi.clock_enabled && !self.wifi.link.detached())
+            || self.i2s.iter().any(|i2s| i2s.streaming())
+            || self.rtc.0.ram.read(0x8c) & (1 << 31) != 0
+    }
     pub fn cycles_until_timer(&self) -> u32 {
         let mut best = self.rtc.next_deadline().map_or(u64::MAX, |t| t.saturating_sub(1) * 1600);
         for timer in &self.timg {
@@ -1248,6 +1274,9 @@ impl Peripherals {
             if let Some(t) = device.next_deadline() {
                 best = best.min(t.saturating_sub(1).saturating_mul(self.apb_divider()));
             }
+        }
+        if self.frc_on {
+            if let Some(c) = self.frc.apb_deadline_cycles(self.apb_divider()) { best = best.min(c); }
         }
         best.min(u64::from(u32::MAX)) as u32
     }
