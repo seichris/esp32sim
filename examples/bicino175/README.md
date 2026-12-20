@@ -48,12 +48,18 @@ upload them. Raw diagnostic logs may contain build paths or synthetic identities
 ./tools/bicino.py screen                    # fresh mounted PNG, path + dimensions + hash
 ./tools/bicino.py input '{"t":"touch","x":135,"y":415,"down":1}'
 ./tools/bicino.py input '{"t":"touch","x":135,"y":415,"down":0}'
+./tools/bicino.py input '{"t":"power","input":"battery 4100 87"}'   # or "usb 1", "key 1", "battery none"
 ./tools/bicino.py restart                   # stop the owned session and boot cached firmware
 ./tools/bicino.py stop
 ```
 
 Open `http://127.0.0.1:17500/` in Brave. Click/drag the real streamed display,
-use the modeled BOOT button for pairing, and inspect USB or ROM logs. The page’s
+use the modeled BOOT button for pairing, and inspect USB or ROM logs. The row
+under the display also has the PWR key, USB power and the battery's mV and %:
+the same `power` inputs as a script, sent when a field changes. The fields show
+what the tab last sent, not what the firmware has read. With firmware `cae2440c`
+a new battery showed in the status bar only after the next boot: use the page's
+Restart, which keeps the chip's battery (CLI `restart` starts at 60 % again). The page’s
 Restart resets the guest; CLI `restart` starts a fresh flash image. `live` runs
 in the foreground until Ctrl-C; `start` explicitly leaves one owned background
 session. Duplicate starts fail. `--port` selects another loopback port.
@@ -373,7 +379,8 @@ describe the native boundary.
   modeled.
 - The AXP2101 is upstream's register model
   ([Power](../../docs/boards.md#power-on-the-amoled-175)): a battery at 3900 mV and 60 %
-  unless a `power` script line changes it, USB power and the PWR key as host inputs. Its IRQ
+  unless a `power` input changes it (a script line, the page's fields or `input`), USB
+  power and the PWR key as host inputs. Its IRQ
   status clears on a write of 1, so clearing IRQs cannot synthesize a button press. Its battery
   is a set value, not a measurement: the status bar reads 60 %, and `BOOT_PMIC` reports
   `battery=1`, discharging. The codec is an initialization stub; the PCF85063A is
