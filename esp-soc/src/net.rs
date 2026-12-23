@@ -5,6 +5,7 @@
 //!   10.0.2.2  gateway / DHCP server  (MAC 02:53:49:4d:00:02)
 //!   10.0.2.3  DNS
 //!   10.0.2.15 the station
+//! `--net nat,station=` moves this layout onto another station address's /24 (`set_station_ip`).
 //! Outbound traffic to the real world needs a NAT backend (docs/networking-plan.md); until then this
 //! answers everything on the local subnet.
 
@@ -15,6 +16,13 @@ use packet::{checksum, dns_question, dns_reply, ethernet, ip_packet, transport_c
 /// (2106-02-07), so the network's clock in microseconds never overflows.
 pub fn parse_epoch(v: &str) -> Result<u64, String> {
     v.parse().ok().filter(|&s| s <= u32::MAX as u64).ok_or_else(|| format!("invalid epoch '{v}': expected seconds since 1970, at most {}", u32::MAX))
+}
+
+/// `station=A.B.C.D` as `--net` takes it: a unicast IPv4 address outside 0/8, 127/8 and 224/3,
+/// whose last byte is neither the network's (0) nor the broadcast's (255) on its /24.
+pub fn parse_station(v: &str) -> Result<[u8; 4], String> {
+    v.parse::<std::net::Ipv4Addr>().ok().map(|a| a.octets()).filter(|o| !matches!(o[0], 0 | 127 | 224..) && !matches!(o[3], 0 | 255))
+        .ok_or_else(|| format!("invalid station address '{v}': expected a unicast IPv4 address whose last byte is 1 to 254"))
 }
 
 pub struct VirtualNet {
@@ -57,24 +65,22 @@ impl VirtualNet {
                      log, nat: None, local_ntp: false, dhcp_acks: 0, dns_answers: 0, ntp_answers: 0, tcp_rejects: 0, arp_replies: 0, pings: 0, unhandled: 0, sta_mac: [0; 6], now_us: 0, epoch_us: None }
     }
 
-    /// Fork only (`--net nat,forward=`): a NAT whose `station_ip` is set moves the virtual network
-    /// onto that address's /24, so the station's lease is the host listener's address and firmware
-    /// can announce an endpoint a phone on the same LAN reaches. The gateway and DNS sit beside it,
-    /// and forwarded connections come from that gateway.
-    pub fn attach_nat(&mut self, mut nat: Option<crate::nat::Nat>) {
-        if let Some(ip) = nat.as_ref().and_then(|nat| nat.station_ip) { self.take_station_address(ip); }
-        if let Some(nat) = nat.as_mut().filter(|nat| nat.station_ip.is_some()) { nat.set_gateway_ip(self.gw_ip); }
-        self.nat = nat;
+    /// Lease the station `ip` (`--net nat,station=`, `parse_station`): the gateway and the DNS
+    /// server keep the default layout's host numbers on its /24, .2 and .3, or .1 and .4 where the
+    /// station is one of those, so `10.0.2.15` is the default layout. The gateway still answers ARP
+    /// for every other address, so the guest's traffic to the rest of the /24 goes through the
+    /// gateway like any other. Call it before the NAT (`set_nat`, which hands it the gateway) and
+    /// before the guest's first lease.
+    pub fn set_station_ip(&mut self, ip: [u8; 4]) {
+        let host = |n: u8| [ip[0], ip[1], ip[2], n];
+        (self.sta_ip, self.gw_ip, self.dns_ip) = (ip, host(if ip[3] == 2 { 1 } else { 2 }), host(if ip[3] == 3 { 4 } else { 3 }));
     }
 
-    /// The station's lease becomes `ip`, with the gateway (.1, or .2 if the station is .1) and DNS
-    /// (.3, or .4 if the station is .3) on the same /24.
-    pub fn take_station_address(&mut self, ip: [u8; 4]) {
-        self.sta_ip = ip;
-        self.gw_ip = ip;
-        self.gw_ip[3] = if ip[3] == 1 { 2 } else { 1 };
-        self.dns_ip = ip;
-        self.dns_ip[3] = if ip[3] == 3 { 4 } else { 3 };
+    /// Put `nat` behind the network, with its forwarded flows coming from this gateway
+    /// (`Nat::set_gateway`).
+    pub fn set_nat(&mut self, mut nat: Option<crate::nat::Nat>) {
+        if let Some(n) = nat.as_mut() { n.set_gateway(self.gw_ip); }
+        self.nat = nat;
     }
 
     /// Handle one Ethernet frame from the station; returns frames to send back to it.
@@ -308,28 +314,35 @@ mod tests {
     }
 
     #[test]
-    fn a_forward_station_address_moves_the_lease_gateway_and_dns() {
-        let mut nat = crate::nat::Nat::new(false);
-        nat.station_ip = Some([192, 168, 1, 50]);
+    fn a_station_address_is_a_unicast_host_on_its_24() {
+        assert_eq!(parse_station("192.168.1.50"), Ok([192, 168, 1, 50]));
+        assert_eq!(parse_station("10.0.2.15"), Ok([10, 0, 2, 15]));
+        for v in ["0.1.2.3", "127.0.0.1", "224.0.0.1", "255.255.255.255", "192.168.1.0", "192.168.1.255", "192.168.1", "::1", ""] {
+            assert!(parse_station(v).is_err(), "{v}");
+        }
+    }
+
+    /// `--net nat,station=`: the DHCP answer leases that address, with the gateway (server id and
+    /// router) and the DNS server on its /24, .2 and .3 as in the default layout.
+    #[test]
+    fn a_station_address_moves_the_lease_with_the_gateway_and_dns_beside_it() {
         let mut net = VirtualNet::new(false);
-        net.attach_nat(Some(nat));
-        assert_eq!((net.sta_ip, net.gw_ip, net.dns_ip), ([192, 168, 1, 50], [192, 168, 1, 1], [192, 168, 1, 3]));
+        net.set_station_ip([192, 168, 1, 50]);
         let mut request = vec![0; 240];
         request[0..3].copy_from_slice(&[1, 1, 6]);
         request[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
         request.extend_from_slice(&[53, 1, 3, 255]);
-        let ack = net.dhcp(&request, &[0x02, 1, 2, 3, 4, 5]);
-        assert_eq!(ack.len(), 1);
-        // the lease (yiaddr) is the forward's address
-        assert_eq!(&ack[0][14 + 20 + 8 + 16..14 + 20 + 8 + 20], &[192, 168, 1, 50]);
-        let mut beside = VirtualNet::new(false);
-        beside.take_station_address([10, 1, 1, 1]);
-        assert_eq!((beside.gw_ip, beside.dns_ip), ([10, 1, 1, 2], [10, 1, 1, 3]));
-        beside.take_station_address([10, 1, 1, 3]);
-        assert_eq!((beside.gw_ip, beside.dns_ip), ([10, 1, 1, 1], [10, 1, 1, 4]));
-        let mut plain = VirtualNet::new(false);
-        plain.attach_nat(Some(crate::nat::Nat::new(false)));
-        assert_eq!(plain.sta_ip, [10, 0, 2, 15], "without a forward the subnet stays");
+        let ack = net.dhcp(&request, &[2, 1, 2, 3, 4, 5]).remove(0);
+        let (ip, bootp) = (&ack[14..34], &ack[42..]);
+        assert_eq!((&ip[12..16], &ip[16..20]), (&[192, 168, 1, 2][..], &[192, 168, 1, 50][..]), "from the gateway, to the lease");
+        assert_eq!((&bootp[16..20], &bootp[240..243]), (&[192, 168, 1, 50][..], &[53, 1, 5][..]), "an ACK of the lease");
+        assert_eq!((&bootp[245..249], &bootp[263..267], &bootp[269..273]), (&[192, 168, 1, 2][..], &[192, 168, 1, 2][..], &[192, 168, 1, 3][..]),
+            "server id, router, DNS");
+        let moved = |ip: [u8; 4]| { let mut net = VirtualNet::new(false); net.set_station_ip(ip); (net.gw_ip, net.dns_ip) };
+        assert_eq!(moved([10, 1, 1, 2]), ([10, 1, 1, 1], [10, 1, 1, 3]), "the station takes .2");
+        assert_eq!(moved([10, 1, 1, 3]), ([10, 1, 1, 2], [10, 1, 1, 4]), "the station takes .3");
+        let default = VirtualNet::new(false);
+        assert_eq!(moved([10, 0, 2, 15]), (default.gw_ip, default.dns_ip), "10.0.2.15 is the default layout");
     }
 
     #[test]

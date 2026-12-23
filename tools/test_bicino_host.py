@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from bicino_ble import Guest
 import bicino_bridge
-from bicino_live import WebSocket, ble_peer_lock
+from bicino_live import WebSocket, ble_peer_lock, map_lan_options
 import bicino
 
 
@@ -79,6 +79,10 @@ class BicinoHostTests(unittest.TestCase):
             stack.enter_context(patch("bicino_bridge.is_running", return_value=False))
             with self.assertRaisesRegex(EOFError, "Live emulator stopped"):
                 bicino_bridge.run(None)
+
+    def test_map_lan_leases_and_forwards_the_same_address(self):
+        self.assertEqual(map_lan_options("192.168.1.50"), ["--wifi", "ssid=Bicino-Sim", "--net", "nat,station=192.168.1.50",
+                                                           "--hostfwd", "tcp:192.168.1.50:8080-:8080"])
 
     def test_rtc_epoch_option_and_command(self):
         for text, value in [("now", "now"), ("none", "none"), ("946684800", 946_684_800), ("4102444799", 4_102_444_799)]:

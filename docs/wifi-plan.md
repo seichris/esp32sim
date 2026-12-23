@@ -81,10 +81,6 @@ Bugs found on the way to a TLS session, each one a place where the model was pla
 - **The AES accelerator's CTR mode** (block mode 3) was being executed as ECB, which the server
   answered with a fatal alert rather than an error we could read.
 
-In this fork, `--net nat,forward=IP:PORT` is a `--hostfwd` to the station on the same port that
-accepts only a loopback or private IPv4 bind. With a private bind the virtual station gets that
-address, so firmware can advertise a reachable endpoint.
-
 Not yet working:
 - Multicast and mDNS, so `esp-web.local` and Home Assistant discovery do not cross; use IP
   addresses. TCP and UDP servers in the guest are reachable with `--hostfwd`.
