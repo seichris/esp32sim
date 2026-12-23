@@ -223,6 +223,11 @@ def start(args):
             return launch(args, lock, storage, card_fds)
 
 
+def map_lan_options(ip):
+    """The guest leases this Mac's address, so the endpoint it announces is the one a phone reaches."""
+    return ["--wifi", "ssid=Bicino-Sim", "--net", f"nat,station={ip}", "--hostfwd", f"tcp:{ip}:8080-:8080"]
+
+
 def launch(args, lock, storage, card_fds):
     # Fail before launching if another application owns the requested port.
     with socket.socket() as probe:
@@ -235,7 +240,7 @@ def launch(args, lock, storage, card_fds):
     del command[pos:pos + 2]
     command.remove("--no-reboot")  # Enable the browser reset button; logs still retain guest faults.
     if args.map_lan_ip is not None:
-        command += ["--wifi", "ssid=Bicino-Sim", "--net", f"nat,forward={args.map_lan_ip}:8080"]
+        command += map_lan_options(args.map_lan_ip)
     command += ["--web", str(args.port), "--web-dir", str(capture.ROOT / "web")]
     capture.save(output / "command.json", command)
     (output / "command.txt").write_text(capture.shlex.join(command) + "\n")

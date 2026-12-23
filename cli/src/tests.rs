@@ -527,17 +527,6 @@ fn hostfwd_is_repeatable_and_kept_with_wifi() {
     assert_eq!(o.hostfwd, ["tcp:127.0.0.1:0-:80", "tcp::0-:443"]);
 }
 
-/// Fork only: `--net nat,forward=` is one more host forward, to the station on the same port.
-#[test]
-fn net_forward_is_a_host_forward_to_the_station() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let (cfgs, nat) = wifi_config(&["ssid=demo".into()], &format!("nat,forward=127.0.0.1:{port}"), false, &[]);
-    assert_eq!(cfgs.len(), 1);
-    let nat = nat.expect("forward needs the NAT");
-    assert_eq!((nat.hostfwd, nat.station_ip), (1, None), "a loopback bind keeps the station's address");
-    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(), "the forward listens");
-}
-
 #[test]
 fn analog_scripts_validate_inputs_and_keep_panel_touch_separate() {
     use esp_soc::ScriptAction;
